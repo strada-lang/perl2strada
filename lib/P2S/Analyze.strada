@@ -439,6 +439,7 @@ func arg_count($n) {
     if ($k eq "un" && $n->{"op"} eq "\\") { return $n->{"e"}->{"k"} eq "paren" ? 0 : 1; }
     if ($k eq "match") { return 0; }
     if ($k eq "bw") { return -1; }
+    if ($k eq "my" && $n->{"e"}) { return arg_count($n->{"e"}); }
     return 1;
 }
 

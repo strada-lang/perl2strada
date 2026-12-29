@@ -466,6 +466,7 @@ func plain_name($c, $n) {
         return $name;
     }
     if ($name =~ /^::(.*)/) { return "main::" . $1; }
+    if (($name eq "Config" || $name eq "Config::Config") && $c->{"p"}->{"src"} =~ /^\s*(?:use|require)\s+Config\b|\$Config::Config/m) { p5($c, "Config"); return "P5::Config"; }
     if ($name =~ /'/) { return $name; }
     return $name;
 }
@@ -745,6 +746,13 @@ func gen_asg($c, $n) {
             return "(" . gen($c, $l->{"c"}) . " ? " . gen($c, $xx) . " : " . gen($c, $yy) . ") = " . gen($c, $r);
         }
     }
+    if ($l->{"k"} eq "local" && $n->{"op"} eq "=" && $l->{"e"}->{"k"} eq "paren" && $l->{"e"}->{"e"} && $l->{"e"}->{"e"}->{"k"} eq "list") {
+        # local (@a, $b) = LIST;
+        my @lv = map { gen($c, $_) } @{$l->{"e"}->{"e"}->{"kids"}};
+        if (scalar(grep { $_ =~ /^[\@%]/ } @lv) && !scalar(grep { $_ !~ /^[\$\@%][\w:]+$/ } @lv)) {
+            return join("", map { "local " . $_ . "; " } grep { $_ ne "\@ARGV" } @lv) . "(" . join(", ", @lv) . ") = " . gen($c, $r);
+        }
+    }
     my $sp = target_special($c, $l);
     if ($sp ne "") {
         my $op = $n->{"op"};
@@ -954,6 +962,11 @@ func gen_un($c, $n) {
     if ($o eq "\\") {
         if (($e->{"k"} eq "var" || $e->{"k"} eq "cast") && $e->{"sig"} eq "*") { return gen($c, $e); }
         if ($e->{"k"} eq "asg") { return "\\(" . gen($c, $e) . ")"; }
+        if ($e->{"k"} eq "my" && $e->{"e"} && $e->{"e"}->{"k"} eq "paren" && $e->{"e"}->{"e"}) {
+            # \my ($a, $b): a reference to each
+            my $in = $e->{"e"}->{"e"};
+            return join(", ", map { "\\" . $e->{"word"} . " " . gen($c, $_) } ($in->{"k"} eq "list" ? @{$in->{"kids"}} : ($in)));
+        }
         if ($e->{"k"} eq "amp") {
             my $q = $e->{"name"} =~ /::/ ? $e->{"name"} : $c->{"pkg"} . "::" . $e->{"name"};
             if (!$c->{"subs"}->{$q} && !$c->{"globsubs"}->{$q} && !$c->{"imp"}->{$e->{"name"}} && ($e->{"name"} =~ /^\w+$/ && !$c->{"p"}->{"known"}->{$e->{"name"}} || $e->{"name"} =~ /^Exporter::/)) {

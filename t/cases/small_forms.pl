@@ -42,3 +42,5 @@ use Carp; { local $SIG{__WARN__} = sub { print "got: ", substr($_[0], 0, 11), "\
 { local ($,, $\) = (":", "!\n"); print 1, 2; print STDOUT "x", "y"; } print "z", "\n";
 { my $q = 3; END { print "end\n" } }
 { no strict 'refs'; my $b = "Pa"; sub three { "three(@_)" } print &{"$b\::hi"}(1), " ", &{"main::three"}(3), "\n"; }
+use Config; print "$Config{ivsize} ", (exists $Config{useperlio} ? 1 : 0), "\n";
+sub cnt { return scalar(@_) . ref($_[0]) } print cnt(\my ($r1, $r2)), "\n"; our (@la, $lb) = (1); { local (@la, $/) = ("a", "b"); print "@la ", defined $/ ? 1 : 0, "\n"; } print "@la\n";

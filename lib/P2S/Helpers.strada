@@ -311,6 +311,11 @@ our $LIST_SEP = " ";
 ## OFS
 our $OFS;
 
+## Config
+our %Config = (intsize => 4, ivsize => 8, uvsize => 8, nvsize => 8, ptrsize => 8, longsize => 8, doublesize => 8, byteorder => "12345678", path_sep => ":",
+    osname => "linux", archname => core::uname()->{"machine"} . "-linux", sh => "/bin/sh", d_fork => "define", useperlio => "define", ivtype => "long", version => "5.38.2",
+    sig_name => "ZERO HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS");
+
 ## print
 # print with $, and $\
 func print {
