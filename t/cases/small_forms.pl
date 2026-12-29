@@ -35,3 +35,10 @@ BEGIN { unshift @INC, "lib", "../lib" }
 package G; sub mod { return "mod(@_)" } *back = *mod; package main; print G::back(1), " ", G->back, "\n";
 { use integer; my $q = 7; print 17 / 5 * 2, " ", ($q + 4) / 3, " "; $q /= 2; print $q, " "; { no integer; print 7 / 2, " "; } print -7 / 2, "\n"; }
 print 7 / 2, "\n";
+package Pa; sub hi { "hi from Pa" } package Ch; sub new { bless {}, shift } package main;
+{ my $m = "Pa"; push @Ch::ISA, $m; print Ch->new->hi, "\n"; }
+for $, ("-", "+") { print "a", "b"; print "\n"; } print "a", "b", "\n";
+use Carp; { local $SIG{__WARN__} = sub { print "got: ", substr($_[0], 0, 11), "\n" }; sub wa { carp("careful") } wa(); }
+{ local ($,, $\) = (":", "!\n"); print 1, 2; print STDOUT "x", "y"; } print "z", "\n";
+{ my $q = 3; END { print "end\n" } }
+{ no strict 'refs'; my $b = "Pa"; sub three { "three(@_)" } print &{"$b\::hi"}(1), " ", &{"main::three"}(3), "\n"; }

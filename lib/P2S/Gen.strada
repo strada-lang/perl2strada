@@ -401,9 +401,15 @@ func gen0($c, $n) {
     if ($k eq "pderef") { return gen_pderef($c, $n); }
     if ($k eq "pslice") { return ($n->{"sig"} eq "%" ? kv_slice($c, $n, "\@{" . gen($c, $n->{"base"}) . "}") : "@{" . gen($c, $n->{"base"}) . "}" . ($n->{"br"} eq "[" ? "[" : "{") . key_text($c, $n->{"sub"}) . ($n->{"br"} eq "[" ? "]" : "}")); }
     if ($k eq "slice") { return gen_slice($c, $n); }
+    if ($k eq "dyn" && $n->{"base"}->{"k"} eq "str" && gen($c, $n->{"base"}) =~ /::/) { need_symtab($c); return p5($c, "code") . "(" . gen($c, $n->{"base"}) . ")->(" . inner($c, $n) . ")"; }
     if ($k eq "dyn") { return gen($c, $n->{"base"}) . "->(" . inner($c, $n) . ")"; }
     if ($k eq "amp") { return gen_amp($c, $n); }
     if ($k eq "ampc" && $n->{"isref"}) { return gen($c, $n->{"e"}); }
+    if ($k eq "ampc") {
+        # &{"PACKAGE::NAME"}(...)
+        my $sy = sym_expr($c, $n);
+        if ($sy ne "") { need_symtab($c); return p5($c, "code") . "(" . full_name($c, $sy) . ")->(" . ($n->{"paren"} ? ($n->{"args"} ? gen($c, $n->{"args"}) : "") : "\@_") . ")"; }
+    }
     if ($k eq "ampc") { return $n->{"paren"} ? gen($c, $n->{"e"}) . "->(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")" : gen($c, $n->{"e"}) . "->(\@_)"; }
     if ($k eq "indirect") { return class_name($c, $n->{"class"}) . "->" . $n->{"name"} . "(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")"; }
     if ($k eq "anona") { return generic($c, $n); }
@@ -474,8 +480,8 @@ func special_var($c, $n) {
         if ($x eq ".") { return "\$" . p5($c, "NR"); }
         if ($x eq "?") { return "\$" . p5($c, "CHILD"); }
         if ($x eq "\"") { return "\$" . p5($c, "LIST_SEP"); }
-        if ($x eq ",") { warn_at($c, $n, "\$, does not change what print writes"); return "\$" . p5($c, "OFS"); }
-        if ($x eq "\\") { warn_at($c, $n, "\$\\ does not change what print writes"); return "\$" . p5($c, "ORS"); }
+        if ($x eq ",") { return "\$" . p5($c, "OFS"); }
+        if ($x eq "\\") { return "\$" . p5($c, "ORS"); }
         if ($x eq ";") { return "\"\\x1c\""; }
         if ($x eq "|") { return "1"; }
         if ($x eq "^W") { return "0"; }
@@ -505,6 +511,7 @@ func gen_var($c, $n) {
         if ($c->{"fhs"}->{$x}) { return fh_name($c, $x); }
         # *alias = *name;  the function of that name
         if ($c->{"subs"}->{$x =~ /::/ ? $x : $c->{"pkg"} . "::" . $x}) { return "\\&" . sub_name($c, $x); }
+        if ($x eq "DATA") { $c->{"fhs"}->{"DATA"} = 1; return "\$DATA"; }
         return unsupported($c, $n, "the glob *" . $x);
     }
     if ($x !~ /^\w+$/ || $x eq "ENV" || $x eq "INC" || $x eq "SIG") {
@@ -1056,6 +1063,10 @@ func gen_print($c, $n) {
     elsif ($n->{"hword"}) { $h = $n->{"hword"} =~ /^STD(?:IN|OUT|ERR)$/ ? $n->{"hword"} : fh_name($c, $n->{"hword"}); }
     elsif ($n->{"hnode"}) { $h = gen($c, $n->{"hnode"}); }
     if ($h) { $h = temp_fh($c, $h); }
+    if ($c->{"p"}->{"src"} =~ /\$[,\\]\s*=[^=~]|\b(?:for|foreach)\s+\$[,\\]\s*\(/ && $w ne "printf") {
+        # a program that sets $, or $\
+        return p5($c, "print") . "(" . ($h // "STDOUT") . ", " . ($a ? gen($c, $a) : "\$_") . ($w eq "say" ? ", \"\\n\"" : "") . ")";
+    }
     if (!$a) { return $w . "(" . ($h ? $h . ", " : "") . "\$_)"; }
     if (!$h) {
         # the first argument of a say or print can be taken for a handle
@@ -1802,6 +1813,11 @@ func gen_builtin($c, $n, $f) {
             return unsupported($c, $n, "each on an array");
         }
     }
+    if (($f eq "push" || $f eq "unshift") && $x && $x->{"k"} eq "var" && $x->{"sig"} eq "@" && $x->{"name"} =~ /^(?:(\w.*)::)?ISA$/) {
+        # parents that only become known while the program runs
+        my $ip = $1 // $c->{"pkg"};
+        return p5($c, "isa_add") . "(\"" . $ip . "\", " . rest_text($c, $n->{"args"}, 1) . ")";
+    }
     if (($f eq "push" || $f eq "unshift" || $f eq "splice") && $x && $x->{"k"} ne "my") {
         my $isarr = ($x->{"k"} eq "var" || $x->{"k"} eq "cast" || $x->{"k"} eq "pderef") && $x->{"sig"} eq "@";
         if (!$isarr) { return $f . "(\@{" . gen($c, $x) . "}, " . rest_text($c, $n->{"args"}, 1) . ")"; }
@@ -1893,7 +1909,11 @@ func imported2($c, $n, $m, $f) {
     if (($f eq "blessed" || $f eq "reftype" || $f eq "toupper" || $f eq "tolower" || $m eq "Scalar::Util") && !$n->{"args"}) { return $t . "(\$_)"; }
     if ($m eq "POSIX" && ($f eq "floor" || $f eq "ceil") && !$n->{"args"}) { return $t . "(\$_)"; }
     if ($m eq "List::Util" && ($f eq "first" || $f eq "any" || $f eq "all" || $f eq "none" || $f eq "notall" || $f eq "reduce") && $n->{"args"}) { return call_text($c, $n, $t); }
-    if ($m eq "Carp") { return call_text($c, $n, $t); }
+    if ($m eq "Carp") {
+        # a warning goes to $SIG{__WARN__}
+        if (($f eq "carp" || $f eq "cluck") && ($c->{"loose"} || $c->{"p"}->{"src"} =~ /__WARN__/)) { return call_text($c, $n, p5($c, "carp")); }
+        return call_text($c, $n, $t);
+    }
     return call_text($c, $n, $t);
 }
 
@@ -1918,6 +1938,10 @@ func gen_test($c, $n, $f, $t) {
         my $re = gen($c, $a[1]);
         if ($re =~ m{^(['"])/(.*)/([a-z]*)\1$}s) { my @l = map { gen($c, $_) } @a; $l[1] = "qr{" . $2 . "}" . $3; return $t . "(" . join(", ", @l) . ")"; }
     }
+    if ($f eq "ok" && scalar(@a) && $a[0]->{"k"} eq "asg" && P2S::Analyze::arg_count($a[0]->{"l"}) == 0) {
+        # ok (@a = f(), "name")
+        return $t . "(" . join(", ", map { "scalar(" . gen($c, $_) . ")" } @a) . ")";
+    }
     if ($TESTPROTO{$f} && $n->{"args"}) {
         my $flat = 1;
         foreach my $x (@a) { if (P2S::Analyze::arg_count($x) != 1) { $flat = 0; } }
@@ -1937,7 +1961,7 @@ func gen_meth($c, $n) {
     if ($inv->{"k"} eq "bw" && ($inv->{"name"} eq "version" || $inv->{"name"} eq "threads")) { return unsupported($c, $n, $inv->{"name"} . "->" . $m); }
     if ($m =~ /^SUPER::(\w+)$/) { my $s = $1; return "SUPER::" . sub_word($c, $s) . "(" . gen($c, $inv) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
     if ($m =~ /^(.*)::(\w+)$/) { return $m . "(" . gen($c, $inv) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
-    if ($IOMETHOD{$m} && !$c->{"methsubs"}->{$m}) {
+    if ($IOMETHOD{$m} && (!$c->{"methsubs"}->{$m} || $c->{"loose"} && !($inv->{"k"} eq "var" && $inv->{"name"} =~ /^(?:self|this|class|proto)$/))) {
         my $h = $inv->{"k"} eq "bw" ? ($inv->{"name"} =~ /^STD/ ? $inv->{"name"} : $c->{"fhs"}->{$inv->{"name"}} ? fh_name($c, $inv->{"name"}) : "") : $inv->{"k"} eq "un" || $inv->{"k"} eq "var" && $inv->{"sig"} eq "*" ? gen($c, $inv) : "";
         if ($h ne "") { $h = $h; }
         elsif ($inv->{"k"} ne "bw") { $h = gen($c, $inv); }
@@ -1976,7 +2000,9 @@ func gen_meth($c, $n) {
 
 func gen_block($c, $b, $drop) {
     my $int = $c->{"integer"};
+    $c->{"inblk"}++;
     my $t = "{" . gen_stmts($c, $b->{"kids"}) . ws_text(toks($c)->[$b->{"b"}]) . "}";
+    $c->{"inblk"}--;
     $c->{"integer"} = $int;
     return $t;
 }
@@ -2166,6 +2192,12 @@ func gen_foreach($c, $n) {
         my @vs = @{$n->{"vars"}};
         return "{ my \@" . $v . " = (" . $l . "); while (my (" . join(", ", map { "\$" . $_ } @vs) . ") = splice(\@" . $v . ", 0, " . scalar(@vs) . ")) " . gen_block($c, $n->{"body"}, 0) . " }";
     }
+    if ($n->{"var"} && $n->{"var"} =~ /^[\\\/,|]$/) {
+        # for $/ (LIST): the variable has each value for one round
+        my $v = "sep" . ++$c->{"rxn"};
+        my $b = gen_block($c, $n->{"body"}, 0);
+        return $tk->[$n->{"a"}]->{"t"} . " my \$" . $v . " (" . $l . ") { local " . gen($c, $n->{"kids"}->[0]) . " = \$" . $v . ";" . substr($b, 1);
+    }
     if ($n->{"cont"}) { warn_at($c, $n, "the continue block of this loop does not run after next"); }
     my $v = "";
     if ($n->{"var"}) { my $x = $n->{"kids"}->[0]; $v = ($n->{"decl"} ? "my " : "") . "\$" . plain_name($c, $x) . " "; }
@@ -2333,7 +2365,7 @@ func gen_stmt($c, $n) {
         return "if (" . $cond . ") " . $t;
     }
     if ($k eq "package") { warn_at($c, $n, "a package statement inside a block"); return ""; }
-    if ($k eq "phase" && ($n->{"depth"} // 0) > 0) {
+    if ($k eq "phase" && (($n->{"depth"} // 0) > 0 || $n->{"name"} eq "END" && $c->{"inblk"})) {
         if ($n->{"name"} eq "END") { return p5($c, "at_end") . "(func " . gen_block($c, $n->{"body"}, 0) . ");"; }
         return gen_block($c, $n->{"body"}, 0);
     }

@@ -67,6 +67,17 @@ func warn {
     return 1;
 }
 
+## carp
+# Carp::carp and cluck: "at FILE line N." of the caller's caller
+func carp {
+    my $c = core::caller(1) // core::caller(0);
+    my $t = join("", @_) . " at " . ($c->{"file"} // "?") . " line " . ($c->{"line"} // 0) . ".\n";
+    if ($P5::on_warn) { $P5::on_warn->($t); return 1; }
+    core::flush(STDOUT);
+    print(STDERR, $t);
+    return 1;
+}
+
 ## unsupported
 func unsupported($what) { my $c = core::caller(0); die(P5::at_line("Not converted from Perl: " . $what, $c)); }
 
@@ -299,6 +310,14 @@ our $LIST_SEP = " ";
 
 ## OFS
 our $OFS;
+
+## print
+# print with $, and $\
+func print {
+    my $h = shift;
+    my $t = join($P5::OFS // "", @_) . ($P5::ORS // "");
+    return print($h, $t) ? 1 : "";
+}
 
 ## ORS
 our $ORS;

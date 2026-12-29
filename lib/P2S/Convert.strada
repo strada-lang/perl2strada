@@ -70,7 +70,7 @@ func unknown_module($c, $m) {
 
 # is M::NAME made by the module itself when it runs?
 func made_later($c, $m, $f) {
-    if ($HAVE{$m} || $MAPPED{$m} || $PRAGMA{$m} || $c->{"pkgs"}->{$m}) { return 0; }
+    if ($MAPPED{$m} || $PRAGMA{$m} || $c->{"pkgs"}->{$m}) { return 0; }
     my $i = module_info($c, $m);
     return $i && $i->{"dyn"} && !$i->{"subs"}->{$f} && !$i->{"subs"}->{"AUTOLOAD"} ? 1 : 0;
 }
