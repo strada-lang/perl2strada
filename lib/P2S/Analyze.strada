@@ -1,0 +1,576 @@
+# P2S::Analyze - what the converter has to know before it writes anything.
+#
+#   prep     takes strings and patterns apart, notes file handles, method names
+#   scope    ties every variable to its declaration; finds the file-level "my"
+#            variables that named subs use (they have to live at file level)
+#   context  void / scalar / list for every expression
+#   params   which subs can take their arguments as real parameters
+
+package P2S::Analyze;
+
+use P2S::Parser;
+use P2S::Interp;
+
+my %SPECIAL = map { $_ => 1 } ("_", "0", "ENV", "ARGV", "INC", "SIG", "STDIN", "STDOUT", "STDERR", "&", "@", "!", ",", ".", "/", "\\", ";", "\"", "\$", "<", ">", "(", ")", "[", "]", "|", "?", "+", "-", "`", "'", "^", "~", "=", "%", ":", "ARGVOUT");
+
+func warn_at($c, $line, $msg) {
+    my $k = $line . ":" . $msg;
+    if ($c->{"warned"}->{$k}) { return; }
+    $c->{"warned"}->{$k} = 1;
+    push(@{$c->{"warnings"}}, { line => $line, msg => $msg });
+}
+
+# ---- prep ----
+
+func set_parts($c, $n, $field, $body, $mode, $delim, $line) {
+    my $parts = P2S::Interp::split_text($c->{"p"}, $body, $mode, $delim, $line);
+    $n->{$field} = $parts;
+    foreach my $x (@{$parts}) {
+        if ($x->{"n"}) { push(@{$n->{"kids"}}, $x->{"n"}); $x->{"n"}->{"instr"} = 1; }
+    }
+}
+
+func prep($c, $n) {
+    my $k = $n->{"k"};
+    if ($k eq "str" || $k eq "qx" || $k eq "match" || $k eq "subst" || $k eq "qr") {
+        my $t = $n->{"tok"};
+        my $d = $t->{"open"} eq $t->{"close"} ? $t->{"open"} : "";
+        $n->{"kids"} = [];
+        if ($t->{"interp"}) { set_parts($c, $n, "parts", $t->{"body"}, $k eq "str" || $k eq "qx" ? "str" : "re", $d, $t->{"line"}); }
+        else { $n->{"parts"} = [{ t => $t->{"body"} }]; }
+        if ($k eq "subst") {
+            if ($t->{"flags"} =~ /e/) {
+                my $q = P2S::Parser::new_parser($t->{"body2"}, $c->{"file"}, $t->{"line"});
+                $q->{"toks"} = $c->{"p"}->{"toks"};
+                $q->{"known"} = $c->{"p"}->{"known"};
+                $q->{"protos"} = $c->{"p"}->{"protos"};
+                $q->{"over"} = $c->{"p"}->{"over"};
+                $q->{"hds"} = $c->{"p"}->{"hds"};
+                $n->{"code"} = P2S::Parser::parse_file($q);
+                pop(@{$q->{"toks"}});
+                push(@{$n->{"kids"}}, $n->{"code"});
+            }
+            elsif ($t->{"interp"} && $t->{"open2"} ne "'") { set_parts($c, $n, "parts2", $t->{"body2"}, "str", $t->{"open2"} eq $t->{"close2"} ? $t->{"open2"} : "", $t->{"line"}); }
+            else { $n->{"parts2"} = [{ t => $t->{"body2"} }]; }
+        }
+    }
+    elsif ($k eq "hd") {
+        my $t = $n->{"tok"};
+        $n->{"kids"} = [];
+        if ($t->{"quote"} eq "\"") { set_parts($c, $n, "parts", $t->{"body"}, "str", "", $t->{"bline"} // $t->{"line"}); }
+    }
+    elsif ($k eq "meth") { $c->{"methods"}->{$n->{"name"}} = 1; push(@{$c->{"mcalls"}->{$n->{"name"}}}, $n); }
+    elsif ($k eq "call") { note_call($c, $n); }
+    elsif ($k eq "print" && $n->{"hword"} && $n->{"hword"} !~ /^STD(?:IN|OUT|ERR)$/) { $c->{"fhs"}->{$n->{"hword"}} = 1; }
+    elsif ($k eq "rl" && $n->{"in"} =~ /^\$\w+$/) {
+        my $pt = P2S::Interp::split_text($c->{"p"}, $n->{"in"}, "str", "", $n->{"line"});
+        if ($pt->[0]->{"n"}) { $n->{"fh"} = $pt->[0]->{"n"}; $n->{"kids"} = [$n->{"fh"}]; }
+    }
+    elsif ($k eq "rl" && $n->{"in"} =~ /^[A-Za-z_]\w*$/ && $n->{"in"} ne "STDIN" && $n->{"in"} ne "ARGV") { $c->{"fhs"}->{$n->{"in"}} = 1; }
+    elsif ($k eq "sort" && $n->{"cmpname"}) { $c->{"sortsubs"}->{$n->{"cmpname"}} = 1; }
+    foreach my $x (@{$n->{"kids"}}) { prep($c, $x); }
+}
+
+func args_of($n) {
+    # the argument nodes of a call as a list
+    my $a = $n->{"args"};
+    if (!$a) { return []; }
+    if ($a->{"k"} eq "list") { return $a->{"kids"}; }
+    return [$a];
+}
+
+func note_call($c, $n) {
+    my $f = $n->{"name"};
+    if ($f eq "open" || $f eq "opendir" || $f eq "sysopen" || $f eq "socket" || $f eq "pipe" || $f eq "close") {
+        foreach my $a (@{args_of($n)}) {
+            if ($a->{"k"} eq "bw" && $a->{"name"} !~ /^STD(?:IN|OUT|ERR)$/) { $c->{"fhs"}->{$a->{"name"}} = 1; }
+            if ($f ne "pipe") { last; }
+        }
+    }
+}
+
+# ---- scopes ----
+
+func new_scope($s) { return { vars => {}, up => $s }; }
+
+func look($s, $key) {
+    while ($s) {
+        my $d = $s->{"vars"}->{$key};
+        if ($d) { return $d; }
+        $s = $s->{"up"};
+    }
+    return undef;
+}
+
+func declare($c, $s, $sig, $name, $word, $line) {
+    my $d = { sig => $sig, name => $name, word => $word, owner => $c->{"owner"}, pkg => $c->{"pkg"}, line => $line, cross => 0, anon => $c->{"inanon"} };
+    $s->{"vars"}->{$sig . $name} = $d;
+    push(@{$c->{"alldecls"}}, $d);
+    return $d;
+}
+
+func var_key($n) {
+    my $s = $n->{"vk"} // $n->{"sig"};
+    return $s eq "\$#" ? "@" : $s;
+}
+
+func scope_var($c, $s, $n) {
+    my $sig = var_key($n);
+    my $name = $n->{"name"};
+    if ($n->{"sig"} eq "*") { return; }
+    if ($name =~ /^(?:main)?::([ab])$/ && $sig eq "\$") { $n->{"name"} = $1; $c->{"cur"}->{"ab"} = 1; return; }
+    if ($name eq "@") { $c->{"cur"}->{"errs"} = ($c->{"cur"}->{"errs"} // 0) + 1; $c->{"errs"} = ($c->{"errs"} // 0) + 1; }
+    if ($name eq "/" || $name eq ".") { $c->{"rs"} = 1; }
+    if ($name eq "_" && $sig eq "@") { $c->{"cur"}->{"args"} = ($c->{"cur"}->{"args"} // 0) + 1; $n->{"argsvar"} = 1; }
+    if ($name =~ /^\d+$/ || $name =~ /^\^/) { return; }
+    my $d = look($s, $sig . $name);
+    if ($d) {
+        $n->{"decl"} = $d;
+        $d->{"used"} = 1;
+        if ($d->{"owner"} ne $c->{"owner"} && $d->{"word"} ne "our") { $d->{"cross"} = 1; }
+        return;
+    }
+    if ($SPECIAL{$name} || $name =~ /::/) { return; }
+    if (($name eq "a" || $name eq "b") && $sig eq "\$") { $c->{"cur"}->{"ab"} = 1; return; }
+    if ($name eq "AUTOLOAD") { return; }
+    $n->{"key"} = $sig . $name;
+    $c->{"implicit"}->{$c->{"pkg"}}->{$sig . $name} = 1;
+}
+
+func scope_list($c, $s, $l) { foreach my $x (@{$l}) { scope($c, $s, $x); } }
+
+func scope_my($c, $s, $n) {
+    my @vs;
+    my $e = $n->{"e"};
+    if ($e->{"k"} eq "paren") {
+        my $in = $e->{"e"};
+        if ($in) { foreach my $x ($in->{"k"} eq "list" ? @{$in->{"kids"}} : ($in)) { if ($x->{"k"} eq "var") { push(@vs, $x); } } }
+    }
+    elsif ($e->{"k"} eq "var") { push(@vs, $e); }
+    my @ds;
+    foreach my $v (@vs) {
+        my $d = declare($c, $s, $v->{"sig"}, $v->{"name"}, $n->{"word"}, $n->{"line"});
+        $v->{"decl"} = $d;
+        $v->{"isdecl"} = 1;
+        push(@ds, $d);
+    }
+    $n->{"ds"} = \@ds;
+    if (scalar(@ds) > 1 || $e->{"k"} eq "paren") { push(@{$c->{"mygroups"}}, \@ds); }
+    if ($n->{"word"} eq "state" && $c->{"inanon"} && $c->{"cur"}->{"node"}) {
+        # it belongs to the closure: gen writes it in front of the func
+        foreach my $d (@ds) { $d->{"inclosure"} = 1; push(@{$c->{"cur"}->{"node"}->{"states"}}, $d); }
+    }
+    elsif ($n->{"word"} eq "state") { push(@{$c->{"states"}}, $n); foreach my $d (@ds) { $d->{"cross"} = 1; } }
+}
+
+func scope_sub($c, $s, $n, $named) {
+    my $s2 = new_scope($s);
+    my $save = $c->{"owner"};
+    my $cur = $c->{"cur"};
+    my $an = $c->{"inanon"};
+    my $info = { node => $n, args => 0, up => $cur, named => $named };
+    $c->{"cur"} = $info;
+    $n->{"info"} = $info;
+    if ($named) {
+        $c->{"subn"}++;
+        $c->{"owner"} = "sub" . $c->{"subn"};
+        $c->{"inanon"} = 0;
+        my $f = $n->{"name"};
+        if ($f !~ /::/) { $f = $c->{"pkg"} . "::" . $f; }
+        $n->{"full"} = $f;
+        $n->{"pkg"} = $c->{"pkg"};
+        $c->{"subs"}->{$f} = $n;
+    } else {
+        $c->{"inanon"} = 1;
+    }
+    if ($n->{"sig"}) {
+        foreach my $v (@{$n->{"sig"}}) {
+            if ($v->{"def"}) { scope($c, $s2, $v->{"def"}); }
+            if ($v->{"name"}) { declare($c, $s2, $v->{"sig"}, $v->{"name"}, "my", $n->{"line"}); }
+        }
+    }
+    scope_list($c, $s2, $n->{"body"}->{"kids"});
+    $c->{"cur"} = $cur;
+    $c->{"owner"} = $save;
+    $c->{"inanon"} = $an;
+}
+
+func scope($c, $s, $n) {
+    my $k = $n->{"k"};
+    $n->{"inpkg"} = $c->{"pkg"};
+    if ($k eq "var") { scope_var($c, $s, $n); return; }
+    if ($k eq "num" || $k eq "bw" || $k eq "bkey") { return; }
+    if ($k eq "my") { scope_my($c, $s, $n); return; }
+    if ($k eq "asg" && !($n->{"l"}->{"k"} ne "my" && $n->{"l"}->{"k"} ne "local")) { scope($c, $s, $n->{"r"}); scope($c, $s, $n->{"l"}); return; }
+    if ($k eq "idx" || $k eq "key" || $k eq "slice") {
+        my $b = $n->{"base"};
+        if (!$n->{"arrow"} && $b->{"k"} eq "var") {
+            $b->{"vk"} = $k eq "idx" || ($k eq "slice" && $n->{"br"} eq "[") ? "@" : "%";
+        }
+        scope($c, $s, $b);
+        if ($n->{"sub"}) { scope($c, $s, $n->{"sub"}); }
+        return;
+    }
+    if ($k eq "sub") { scope_sub($c, $s, $n, 1); return; }
+    if ($k eq "anons") { scope_sub($c, $s, $n, 0); return; }
+    if ($k eq "block") { scope_list($c, new_scope($s), $n->{"kids"}); return; }
+    if ($k eq "if" || $k eq "while" || $k eq "cfor") { scope_list($c, new_scope($s), $n->{"kids"}); return; }
+    if ($k eq "foreach") {
+        if ($n->{"list"}) { scope($c, $s, $n->{"list"}); }
+        my $s2 = new_scope($s);
+        if ($n->{"decl"}) {
+            my $w = $n->{"decl"};
+            if ($n->{"vars"}) { foreach my $v (@{$n->{"vars"}}) { declare($c, $s2, "\$", $v, "my", $n->{"line"}); } }
+            else {
+                my $d = declare($c, $s2, "\$", $n->{"var"}, $w, $n->{"line"});
+                $n->{"kids"}->[0]->{"decl"} = $d;
+                $n->{"kids"}->[0]->{"sig"} = "\$";
+                $n->{"kids"}->[0]->{"name"} = $n->{"var"};
+            }
+        } elsif ($n->{"var"}) {
+            my $v = $n->{"kids"}->[0];
+            $v->{"sig"} = "\$";
+            $v->{"name"} = $n->{"var"};
+            scope_var($c, $s, $v);
+        }
+        scope($c, $s2, $n->{"body"});
+        if ($n->{"cont"}) { scope($c, $s2, $n->{"cont"}); }
+        return;
+    }
+    if ($k eq "try") {
+        scope($c, $s, $n->{"body"});
+        if ($n->{"catch"}) {
+            my $s2 = new_scope($s);
+            if ($n->{"var"}) { declare($c, $s2, "\$", $n->{"var"}, "my", $n->{"line"}); }
+            scope($c, $s2, $n->{"catch"});
+        }
+        if ($n->{"finally"}) { scope($c, $s, $n->{"finally"}); }
+        return;
+    }
+    if ($k eq "call") {
+        my $f = $n->{"name"};
+        if (($f eq "shift" || $f eq "pop") && !$n->{"args"}) {
+            $n->{"insub"} = $c->{"cur"}->{"node"} ? 1 : 0;
+            $c->{"cur"}->{"args"} = ($c->{"cur"}->{"args"} // 0) + 1;
+        }
+        $n->{"insub"} = $c->{"cur"}->{"node"} ? 1 : 0;
+        if ($c->{"p"}->{"known"}->{$f}) { push(@{$c->{"calls"}->{$f}}, $n); }
+        elsif ($f =~ /::/) { push(@{$c->{"calls"}->{$f}}, $n); }
+        if ($n->{"block"}) { $n->{"block"}->{"info"} = { args => 0, up => $c->{"cur"} }; }
+    }
+    if ($k eq "sort") {
+        # its $a and $b are not those of the function around it
+        my $ab = $c->{"cur"}->{"ab"};
+        scope_list($c, $s, $n->{"kids"});
+        $c->{"cur"}->{"ab"} = $ab;
+        return;
+    }
+    if ($k eq "amp") {
+        if (!$n->{"paren"}) { $c->{"refd"}->{$n->{"name"}} = 1; if (!$n->{"isref"}) { $c->{"cur"}->{"args"} = ($c->{"cur"}->{"args"} // 0) + 1; } }
+        else { push(@{$c->{"calls"}->{$n->{"name"}}}, $n); }
+    }
+    if ($k eq "un" && $n->{"op"} eq "\\" && ($n->{"e"}->{"k"} eq "amp" || $n->{"e"}->{"k"} eq "ampc")) { $n->{"e"}->{"isref"} = 1; }
+    if ($k eq "call" && ($n->{"name"} eq "defined" || $n->{"name"} eq "exists") && $n->{"args"} && ($n->{"args"}->{"k"} eq "amp" || $n->{"args"}->{"k"} eq "ampc")) { $n->{"args"}->{"isref"} = 1; }
+    if ($k eq "ampc" && !$n->{"paren"} && !$n->{"isref"}) { $c->{"cur"}->{"args"} = ($c->{"cur"}->{"args"} // 0) + 1; }
+    if ($k eq "jump" && $n->{"word"} eq "goto") { $c->{"cur"}->{"args"} = ($c->{"cur"}->{"args"} // 0) + 1; }
+    scope_list($c, $s, $n->{"kids"});
+}
+
+# The statements at the top of the file. Statements that run at the same time
+# share an owner: all of main's, and in a module each group between subs.
+func scope_file($c, $kids, $s) {
+    foreach my $st (@{$kids}) {
+        my $k = $st->{"k"};
+        if ($k eq "package") {
+            if ($st->{"body"}) {
+                my $save = $c->{"pkg"};
+                if ($st->{"name"} ne "") { $c->{"pkg"} = $st->{"name"}; }
+                $st->{"outer"} = $save;
+                scope_file($c, $st->{"body"}->{"kids"}, new_scope($s));
+                $c->{"pkg"} = $save;
+            } else {
+                $c->{"pkg"} = $st->{"name"};
+            }
+            $c->{"group"}++;
+            next;
+        }
+        if ($k eq "sub" || $k eq "use") { $c->{"group"}++; }
+        $c->{"owner"} = $c->{"pkg"} eq "main" && !$c->{"module"} ? "main" : "run" . $c->{"group"};
+        if ($k eq "phase") { $c->{"group"}++; $c->{"owner"} = "phase" . $c->{"group"}; $c->{"group"}++; }
+        $st->{"owner"} = $c->{"owner"};
+        scope($c, $s, $st);
+    }
+}
+
+# ---- context ----
+
+my %LISTARG = map { $_ => 1 } qw(push unshift splice join sprintf die warn return reverse unlink chmod chown utime kill system exec pack printf keys values each bless);
+my %CMP = map { $_ => 1 } ("==", "!=", "<", ">", "<=", ">=", "eq", "ne", "lt", "gt", "le", "ge", "=~", "!~", "~~");
+
+func ctx_all($c, $l, $w) { foreach my $x (@{$l}) { ctx($c, $x, $w); } }
+
+func is_listy_lhs($l) {
+    my $k = $l->{"k"};
+    if ($k eq "my" || $k eq "local") { return is_listy_lhs($l->{"e"}); }
+    if ($k eq "paren" || $k eq "slice" || $k eq "pslice") { return 1; }
+    if ($k eq "pderef") { return $l->{"sig"} eq "@" || $l->{"sig"} eq "%" ? 1 : 0; }
+    if ($k eq "var" || $k eq "cast") { return $l->{"sig"} eq "@" || $l->{"sig"} eq "%" ? 1 : 0; }
+    return 0;
+}
+
+func ctx_stmts($c, $l, $last) {
+    my $n = scalar(@{$l});
+    for (my $i = 0; $i < $n; $i++) { ctx($c, $l->[$i], $i == $n - 1 ? $last : "v"); }
+}
+
+# w: v (void), s (one value), l (list), b (truth), r (what a sub returns)
+func ctx($c, $n, $w) {
+    my $k = $n->{"k"};
+    $n->{"want"} = $w;
+    if ($k eq "expr") {
+        ctx($c, $n->{"e"}, $w);
+        if ($n->{"mod"}) { my $m = $n->{"mod"}->{"word"}; ctx($c, $n->{"mod"}->{"e"}, $m eq "for" || $m eq "foreach" ? "l" : "b"); }
+        return;
+    }
+    if ($k eq "block") { ctx_stmts($c, $n->{"kids"}, $w eq "b" ? "s" : $w); return; }
+    if ($k eq "sub" || $k eq "anons") { if ($n->{"sig"}) { foreach my $v (@{$n->{"sig"}}) { if ($v->{"def"}) { ctx($c, $v->{"def"}, "s"); } } } ctx($c, $n->{"body"}, "r"); return; }
+    if ($k eq "if") { foreach my $a (@{$n->{"arms"}}) { if ($a->{"cond"}) { ctx($c, $a->{"cond"}, "b"); } ctx($c, $a->{"body"}, $w); } return; }
+    if ($k eq "while") { if ($n->{"cond"}) { ctx($c, $n->{"cond"}, "b"); } ctx($c, $n->{"body"}, "v"); if ($n->{"cont"}) { ctx($c, $n->{"cont"}, "v"); } return; }
+    if ($k eq "cfor") { if ($n->{"init"}) { ctx($c, $n->{"init"}, "v"); } if ($n->{"cond"}) { ctx($c, $n->{"cond"}, "b"); } if ($n->{"step"}) { ctx($c, $n->{"step"}, "v"); } ctx($c, $n->{"body"}, "v"); return; }
+    if ($k eq "foreach") { if ($n->{"list"}) { ctx($c, $n->{"list"}, "l"); } ctx($c, $n->{"body"}, "v"); if ($n->{"cont"}) { ctx($c, $n->{"cont"}, "v"); } return; }
+    if ($k eq "given" || $k eq "when") { ctx($c, $n->{"e"}, $k eq "when" ? "b" : "s"); ctx($c, $n->{"body"}, "v"); return; }
+    if ($k eq "bare" || $k eq "label" || $k eq "try") { ctx_all($c, $n->{"kids"}, $w); return; }
+    if ($k eq "file") { ctx_stmts($c, $n->{"kids"}, $w); return; }
+    if ($k eq "paren" || $k eq "list") { ctx_all($c, $n->{"kids"}, $w eq "b" ? "s" : $w); if ($k eq "paren" && $n->{"e"} && $w eq "b") { ctx($c, $n->{"e"}, "b"); } return; }
+    if ($k eq "asg") {
+        my $l = is_listy_lhs($n->{"l"});
+        ctx($c, $n->{"r"}, $n->{"op"} eq "=" && $l ? "l" : "s");
+        ctx($c, $n->{"l"}, $l ? "l" : "s");
+        return;
+    }
+    if ($k eq "tern") { ctx($c, $n->{"c"}, "b"); ctx($c, $n->{"x"}, $w); ctx($c, $n->{"y"}, $w); return; }
+    if ($k eq "bin") {
+        my $o = $n->{"op"};
+        if ($o eq "&&" || $o eq "||" || $o eq "and" || $o eq "or" || $o eq "xor") {
+            my $lw = $w eq "b" || (($o eq "and" || $o eq "or" || $o eq "&&" || $o eq "||") && $w eq "v") ? "b" : "s";
+            ctx($c, $n->{"l"}, $lw);
+            ctx($c, $n->{"r"}, $w);
+            return;
+        }
+        if ($o eq "//") { ctx($c, $n->{"l"}, "s"); ctx($c, $n->{"r"}, $w); return; }
+        if ($o eq "x") { ctx($c, $n->{"l"}, $n->{"l"}->{"k"} eq "paren" || $n->{"l"}->{"k"} eq "qw" ? "l" : "s"); ctx($c, $n->{"r"}, "s"); return; }
+        ctx($c, $n->{"l"}, "s");
+        ctx($c, $n->{"r"}, "s");
+        return;
+    }
+    if ($k eq "un") { ctx($c, $n->{"e"}, $n->{"op"} eq "!" || $n->{"op"} eq "not" ? "b" : $n->{"op"} eq "\\" ? "l" : "s"); return; }
+    if ($k eq "idx" || $k eq "key" || $k eq "globslot") { ctx($c, $n->{"base"}, "s"); if ($n->{"sub"}) { ctx($c, $n->{"sub"}, "s"); } return; }
+    if ($k eq "slice" || $k eq "lslice" || $k eq "pslice") { ctx($c, $n->{"base"}, $k eq "lslice" ? "l" : "s"); if ($n->{"sub"}) { ctx($c, $n->{"sub"}, "l"); } return; }
+    if ($k eq "dyn") { ctx($c, $n->{"base"}, "s"); if ($n->{"sub"}) { ctx($c, $n->{"sub"}, "l"); } return; }
+    if ($k eq "meth") { ctx($c, $n->{"inv"}, "s"); if ($n->{"args"}) { ctx($c, $n->{"args"}, "l"); } if ($w ne "v") { $c->{"valused"}->{$n->{"name"}} = 1; } if ($w eq "l" || $w eq "r") { $c->{"listused"}->{$n->{"name"}} = 1; } return; }
+    if ($k eq "call") {
+        my $f = $n->{"name"};
+        if ($n->{"block"}) { ctx($c, $n->{"block"}, "s"); }
+        if ($w ne "v") { $c->{"valused"}->{$f =~ /::(\w+)$/ ? $1 : $f} = 1; }
+        if ($w eq "l" || $w eq "r") { $c->{"listused"}->{$f =~ /::(\w+)$/ ? $1 : $f} = 1; }
+        if (!$n->{"args"}) { return; }
+        if ($c->{"p"}->{"known"}->{$f} || !P2S::Parser::is_builtin($f)) { ctx($c, $n->{"args"}, "l"); return; }
+        if ($f eq "chomp" || $f eq "chop" || $f eq "defined" || $f eq "exists" || $f eq "delete" || $f eq "local") { ctx($c, $n->{"args"}, $f eq "chomp" ? "c" : "s"); return; }
+        if ($LISTARG{$f}) {
+            my $a = args_of($n);
+            for (my $i = 0; $i < scalar(@{$a}); $i++) { ctx($c, $a->[$i], ($f eq "join" || $f eq "sprintf") && $i == 0 ? "s" : "l"); }
+            $n->{"args"}->{"want"} = "l";
+            return;
+        }
+        ctx($c, $n->{"args"}, "s");
+        return;
+    }
+    if ($k eq "print" || $k eq "return" || $k eq "anona" || $k eq "anonh" || $k eq "sort" || $k eq "amp" || $k eq "ampc" || $k eq "indirect") {
+        foreach my $x (@{$n->{"kids"}}) { ctx($c, $x, $k eq "return" ? "r" : $k eq "ampc" && $x->{"b"} == $n->{"e"}->{"b"} ? "s" : $k eq "sort" && $x->{"k"} eq "block" ? "s" : "l"); }
+        return;
+    }
+    if ($k eq "mapg") { foreach my $x (@{$n->{"kids"}}) { ctx($c, $x, $x->{"k"} eq "block" && $n->{"word"} eq "grep" ? "b" : "l"); } return; }
+    if ($k eq "dob") { ctx($c, $n->{"body"}, $w); return; }
+    if ($k eq "evalb") { ctx($c, $n->{"body"}, $w); return; }
+    if ($k eq "my" || $k eq "local") { ctx($c, $n->{"e"}, $w); return; }
+    if ($k eq "str" || $k eq "hd" || $k eq "qx" || $k eq "match" || $k eq "subst" || $k eq "qr") {
+        foreach my $x (@{$n->{"kids"}}) { ctx($c, $x, ($x->{"k"} eq "var" || $x->{"k"} eq "cast" || $x->{"k"} eq "slice") && $x->{"sig"} eq "@" ? "l" : "s"); }
+        return;
+    }
+    if ($k eq "cast") { ctx($c, $n->{"e"}, "s"); return; }
+    ctx_all($c, $n->{"kids"}, $k eq "phase" ? "v" : "s");
+}
+
+# ---- parameters ----
+
+# How many values an argument gives: 1, 0 (a list of any length), -1 (a call:
+# most give one value)
+func arg_count($n) {
+    my $k = $n->{"k"};
+    if ($k eq "var" || $k eq "cast" || $k eq "pderef") { return $n->{"sig"} eq "\$" || $n->{"sig"} eq "\$#" ? 1 : 0; }
+    if ($k eq "slice" || $k eq "pslice" || $k eq "lslice" || $k eq "mapg" || $k eq "sort" || $k eq "qw" || $k eq "rl") { return 0; }
+    if ($k eq "paren") { return $n->{"e"} ? arg_count($n->{"e"}) : 0; }
+    if ($k eq "list") { return 0; }
+    if ($k eq "bin") { my $o = $n->{"op"}; return $o eq ".." || $o eq "..." || ($o eq "x" && $n->{"l"}->{"k"} eq "paren") ? 0 : $o eq "||" || $o eq "&&" || $o eq "//" ? arg_count($n->{"r"}) : 1; }
+    if ($k eq "tern") { my $x = arg_count($n->{"x"}); my $y = arg_count($n->{"y"}); return $x == 0 || $y == 0 ? 0 : $x == 1 && $y == 1 ? 1 : -1; }
+    if ($k eq "call") {
+        my $f = $n->{"name"};
+        if ($f eq "keys" || $f eq "values" || $f eq "each" || $f eq "split" || $f eq "reverse" || $f eq "splice" || $f eq "caller" || $f eq "localtime" || $f eq "gmtime" || $f eq "stat" || $f eq "unpack" || $f eq "glob") { return 0; }
+        return P2S::Parser::is_builtin($f) ? 1 : -1;
+    }
+    if ($k eq "meth" || $k eq "dyn" || $k eq "amp" || $k eq "ampc" || $k eq "dob" || $k eq "evalb") { return -1; }
+    if ($k eq "un" && $n->{"op"} eq "\\") { return $n->{"e"}->{"k"} eq "paren" ? 0 : 1; }
+    if ($k eq "match") { return 0; }
+    if ($k eq "bw") { return -1; }
+    return 1;
+}
+
+# [least, most (-1: any number), certain]
+func count_args($n, $extra) {
+    my $min = $extra;
+    my $max = $extra;
+    foreach my $a (@{args_of($n)}) {
+        my $x = arg_count($a);
+        if ($x == 0) { return [$min, -1]; }
+        if ($x == 1) { $min++; }
+        $max++;
+    }
+    return [$min, $max];
+}
+
+func is_args_var($n) { return $n && $n->{"k"} eq "var" && $n->{"sig"} eq "@" && $n->{"name"} eq "_" ? 1 : 0; }
+
+func is_shift($n) {
+    return $n && $n->{"k"} eq "call" && $n->{"name"} eq "shift" && (!$n->{"args"} || is_args_var($n->{"args"}) || ($n->{"args"}->{"k"} eq "paren" && is_args_var($n->{"args"}->{"e"}))) ? 1 : 0;
+}
+
+# The parameters a sub takes at its start:
+#   { vars => [{sig, name, decl, def (node), op}], drop => N statements }
+func leading_params($n) {
+    my @vars;
+    my $drop = 0;
+    my $uses = 0;
+    foreach my $st (@{$n->{"body"}->{"kids"}}) {
+        if ($st->{"k"} ne "expr" || $st->{"mod"}) { last; }
+        my $e = $st->{"e"};
+        if ($e->{"k"} ne "asg" || $e->{"op"} ne "=" || $e->{"l"}->{"k"} ne "my" || $e->{"l"}->{"word"} ne "my") { last; }
+        my $t = $e->{"l"}->{"e"};
+        my $r = $e->{"r"};
+        if ($t->{"k"} eq "paren" && is_args_var($r)) {
+            my $ok = 1;
+            my $in = $t->{"e"};
+            foreach my $v ($in ? ($in->{"k"} eq "list" ? @{$in->{"kids"}} : ($in)) : ()) {
+                if ($v->{"k"} ne "var") { $ok = 0; last; }
+                push(@vars, { sig => $v->{"sig"}, name => $v->{"name"}, decl => $v->{"decl"} });
+            }
+            if (!$ok) { return undef; }
+            $uses++;
+            $drop++;
+            last;
+        }
+        if ($t->{"k"} eq "var" && $t->{"sig"} eq "@" && is_args_var($r)) {
+            push(@vars, { sig => "@", name => $t->{"name"}, decl => $t->{"decl"} });
+            $uses++;
+            $drop++;
+            last;
+        }
+        if ($t->{"k"} eq "paren" && $t->{"e"} && $t->{"e"}->{"k"} eq "var" && $t->{"e"}->{"sig"} eq "\$" && is_shift($r)) { $t = $t->{"e"}; }
+        if ($t->{"k"} ne "var" || $t->{"sig"} ne "\$") { last; }
+        my $def = undef;
+        my $op = "";
+        if ($r->{"k"} eq "bin" && ($r->{"op"} eq "||" || $r->{"op"} eq "//") && is_shift($r->{"l"})) { $def = $r->{"r"}; $op = $r->{"op"}; $r = $r->{"l"}; }
+        if (!is_shift($r)) { last; }
+        push(@vars, { sig => "\$", name => $t->{"name"}, decl => $t->{"decl"}, def => $def, op => $op, st => $st });
+        $uses++;
+        $drop++;
+    }
+    if ($drop == 0) { return undef; }
+    return { vars => \@vars, drop => $drop, uses => $uses };
+}
+
+func plan_params($c, $n) {
+    my $nm = $n->{"name"};
+    my $short = $nm =~ /::(\w+)$/ ? $1 : $nm;
+    if ($n->{"sig"}) {
+        my @v = map { { sig => $_->{"sig"}, name => $_->{"name"}, sdef => $_->{"def"}, sop => $_->{"op"} } } @{$n->{"sig"}};
+        return { vars => \@v, drop => 0, min => 0, fixed => 1 };
+    }
+    if ($short eq "AUTOLOAD" || $short eq "DESTROY" || $short eq "import") { return undef; }
+    my $lp = leading_params($n);
+    if (!$lp || $lp->{"uses"} != ($n->{"info"}->{"args"} // 0)) { return undef; }
+    my @v = @{$lp->{"vars"}};
+    my %seen;
+    my $slurpy = 0;
+    for (my $i = 0; $i < scalar(@v); $i++) {
+        if ($seen{$v[$i]->{"name"}}++) { return undef; }
+        if ($v[$i]->{"sig"} ne "\$") { if ($i != scalar(@v) - 1) { return undef; } $slurpy = 1; }
+        if ($v[$i]->{"decl"} && $v[$i]->{"decl"}->{"cross"}) { return undef; }
+        if ($v[$i]->{"name"} eq "_") { return undef; }
+    }
+    my $np = scalar(@v) - $slurpy;
+    my $min = $np;
+    my @sites;
+    foreach my $x (@{$c->{"calls"}->{$short} // []}, @{$nm eq $n->{"full"} ? [] : $c->{"calls"}->{$n->{"full"}} // []}) { push(@sites, count_args($x, 0)); }
+    my $calls = scalar(@sites);
+    foreach my $x (@{$c->{"mcalls"}->{$short} // []}) {
+        my $cn = count_args($x, 1);
+        # a method call that is short leaves the rest undef by itself
+        if ($cn->[1] < 0 || $cn->[0] < 1) { push(@sites, $cn); } else { push(@sites, [$np, $cn->[1]]); }
+    }
+    foreach my $s (@sites) {
+        if (!$slurpy && ($s->[1] < 0 || $s->[1] > $np)) { return undef; }
+        if ($s->[0] < $min) { $min = $s->[0]; }
+    }
+    my $method = $np > 0 && $v[0]->{"name"} =~ /^(?:self|class|this|proto|pkg|invocant|c)$/ ? 1 : 0;
+    # callers this file does not show may pass less
+    if (!$method && ($c->{"refd"}->{$short} || $c->{"refd"}->{$n->{"full"}} || $c->{"module"})) { $min = 0; }
+    # undef passed on purpose is not the same as nothing passed: keep || and //
+    return { vars => \@v, drop => $lp->{"drop"}, min => $min, method => $method };
+}
+
+# ---- everything ----
+
+func file_names($c) {
+    # two file-level variables of one name cannot share it
+    my %taken;
+    foreach my $g (@{$c->{"mygroups"}}) {
+        my $any = 0;
+        foreach my $d (@{$g}) { if ($d->{"cross"}) { $any = 1; } }
+        if ($any) { foreach my $d (@{$g}) { $d->{"cross"} = 1; } }
+    }
+}
+
+# { package Foo; ... } at the top of the file is a package of its own
+func own_package($l) {
+    foreach my $n (@{$l}) {
+        if ($n->{"k"} eq "package" && $n->{"body"}) { own_package($n->{"body"}->{"kids"}); }
+        if ($n->{"k"} ne "bare" || scalar(@{$n->{"kids"}}) != 1) { next; }
+        my $in = 0;
+        foreach my $x (@{$n->{"body"}->{"kids"}}) { if ($x->{"k"} eq "package") { $in = 1; } }
+        if (!$in) { next; }
+        $n->{"k"} = "package";
+        $n->{"name"} = "";
+        own_package($n->{"body"}->{"kids"});
+    }
+}
+
+func analyze($c, $file) {
+    foreach my $x (@{$file->{"kids"}}) { prep($c, $x); }
+    $c->{"cur"} = { args => 0 };
+    $c->{"owner"} = "main";
+    $c->{"pkg"} = "main";
+    $c->{"group"} = 0;
+    $c->{"subn"} = 0;
+    $c->{"inanon"} = 0;
+    $c->{"mygroups"} = [];
+    $c->{"states"} = [];
+    $c->{"top"} = $c->{"cur"};
+    scope_file($c, $file->{"kids"}, new_scope(undef));
+    file_names($c);
+    foreach my $x (@{$file->{"kids"}}) { ctx($c, $x, "v"); }
+    foreach my $f (sort(keys(%{$c->{"subs"}}))) {
+        my $n = $c->{"subs"}->{$f};
+        if ($c->{"sortsubs"}->{$n->{"name"}} || (($n->{"info"}->{"ab"} // 0) && !($n->{"info"}->{"args"} // 0))) { next; }
+        $n->{"plan"} = plan_params($c, $n);
+    }
+}

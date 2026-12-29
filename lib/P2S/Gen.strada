@@ -1,0 +1,2066 @@
+# P2S::Gen - writes a parsed Perl expression or statement as Strada.
+#
+# The default for every node is its own text with the nodes inside it
+# converted. The functions below are the exceptions.
+#
+# Marks in the text, resolved at the end by P2S::Convert::finish:
+#   \x01N\x02  here-document N's body stands here
+#   \x03N\x04  the operator of here-document N
+#   \x05       a line end that must not be followed by indentation
+
+package P2S::Gen;
+
+use P2S::Parser;
+use P2S::Interp;
+use P2S::Analyze;
+
+func warn_at($c, $n, $msg) { P2S::Analyze::warn_at($c, ref($n) ? $n->{"line"} : $n, $msg); }
+
+func p5($c, $name) { $c->{"helpers"}->{$name} = 1; return "P5::" . $name; }
+
+func keep_lines($s) { $s =~ s/\n/\x05/g; return $s; }
+
+# White space between tokens. POD must stay at the start of its lines.
+func ws_text($t) {
+    my $w = $t->{"ws"};
+    # "#if" at the start of a line is for Strada's preprocessor
+    if (index($w, "#") >= 0) { $w =~ s/(^|\n)([ \t]*)#(?=(?:if|ifdef|ifndef|elif|else|endif|define|undef|include|error|warning)\b)/${$1}${$2}# /g; }
+    if ($w !~ /(?:^|\n)=[a-z]/) { return $w; }
+    my $out = "";
+    my $pod = 0;
+    foreach my $l (split(/\n/, $w, -1)) {
+        if (!$pod && $l =~ /^=[a-z]/) { $pod = 1; if (substr($out, -1) eq "\n") { $out = substr($out, 0, length($out) - 1) . "\x05"; } }
+        $out .= $l . ($pod && $l !~ /^=cut/ ? "\x05" : "\n");
+        if ($l =~ /^=cut/) { $pod = 0; }
+    }
+    chop($out);
+    return $out;
+}
+
+func toks($c) { return $c->{"p"}->{"toks"}; }
+
+func gen_range($c, $a, $b, $kids, $first) {
+    my $tk = toks($c);
+    my $out = "";
+    my %at;
+    foreach my $k (@{$kids}) { if ($k->{"b"} >= $k->{"a"}) { $at{$k->{"a"}} = $k; } }
+    my $i = $a;
+    while ($i <= $b) {
+        my $t = $tk->[$i];
+        if ($i > $a) { $out .= ws_text($t); }
+        my $k = $at{$i};
+        if ($k && $k->{"b"} <= $b) { $out .= gen($c, $k); $i = $k->{"b"} + 1; next; }
+        if ($i == $a && defined($first)) { $out .= $first; }
+        elsif ($t->{"k"} eq "v" && $t->{"br"}) { $out .= $t->{"sig"} . $t->{"name"}; }
+        else { $out .= $t->{"t"}; }
+        $i++;
+    }
+    return $out;
+}
+
+func generic($c, $n) { return gen_range($c, $n->{"a"}, $n->{"b"}, $n->{"kids"}, undef); }
+
+# ---- text in strings ----
+
+func esc_text($c, $s, $repl) {
+    if (index($s, "\\") < 0) { return keep_lines($s); }
+    my $out = "";
+    my $n = length($s);
+    my $i = 0;
+    while ($i < $n) {
+        my $ch = substr($s, $i, 1);
+        if ($ch ne "\\") { $out .= $ch; $i++; next; }
+        my $rest = substr($s, $i + 1);
+        my $d = substr($rest, 0, 1);
+        if ($repl && $rest =~ /^([1-9])(?!\d)/) { $out .= "\${\$" . $1 . "}"; $i += 2; next; }
+        if ($rest =~ /^(0[0-7]{1,2}|[1-7][0-7]{1,2})/) { my $o = $1; $out .= sprintf("\\x{%x}", oct($o)); $i += 1 + length($o); next; }
+        if ($d eq "c") { $out .= sprintf("\\x{%x}", ord(uc(substr($rest, 1, 1))) ^ 64); $i += 3; next; }
+        if ($d ne "" && index("ntr0abefxN\\\"\$@", $d) >= 0) { $out .= "\\" . $d; $i += 2; next; }
+        if ($repl && $d eq "/") { $out .= "\\/"; $i += 2; next; }
+        if ($d eq "}" || $d eq "{" || $d eq "|" || $d eq "!" || $d eq "]" || $d eq ")" || $d eq "(" || $d eq "[" || $d eq ">" || $d eq "<") { $out .= "\\" . $d; $i += 2; next; }
+        $out .= $d;
+        $i += 2;
+    }
+    return keep_lines($out);
+}
+
+func pieces($parts) {
+    my @l;
+    foreach my $p (@{$parts}) {
+        if ($p->{"n"}) { push(@l, { n => $p->{"n"} }); next; }
+        my $s = $p->{"t"};
+        my $cur = "";
+        my $i = 0;
+        my $n = length($s);
+        while ($i < $n) {
+            my $ch = substr($s, $i, 1);
+            if ($ch eq "\\") {
+                my $d = substr($s, $i + 1, 1);
+                if ($d ne "" && index("LUEQulF", $d) >= 0) {
+                    if ($cur ne "") { push(@l, { t => $cur }); }
+                    $cur = "";
+                    push(@l, { op => $d });
+                    $i += 2;
+                    next;
+                }
+                $cur .= $ch . $d;
+                $i += 2;
+                next;
+            }
+            $cur .= $ch;
+            $i++;
+        }
+        if ($cur ne "") { push(@l, { t => $cur }); }
+    }
+    return \@l;
+}
+
+func list_sep($c) { return $c->{"listsep"} ? "\$" . p5($c, "LIST_SEP") : "\" \""; }
+
+func is_arrayish($n) {
+    my $k = $n->{"k"};
+    return ($k eq "var" || $k eq "cast" || $k eq "slice" || $k eq "pslice" || $k eq "pderef") && ($n->{"sig"} eq "@") ? 1 : 0;
+}
+
+func interp_node($c, $n) {
+    if ($n->{"k"} eq "var" && $n->{"sig"} eq "\$" && $n->{"name"} =~ /^[A-Za-z_]\w*$/) {
+        my $t = gen($c, $n);
+        if ($t =~ /^\$([A-Za-z_]\w*)$/) { return "\${" . $1 . "}"; }
+        return "\${" . $t . "}";
+    }
+    if (is_arrayish($n)) {
+        if ($n->{"k"} eq "cast" && $n->{"e"}->{"k"} eq "anona" && $n->{"e"}->{"e"}) {
+            my $in = $n->{"e"}->{"e"};
+            mark_text($in);
+            if (P2S::Analyze::arg_count($in) == 1) { return "\${" . gen($c, $in) . "}"; }
+            return "\${join(" . list_sep($c) . ", " . gen($c, $in) . ")}";
+        }
+        return "\${join(" . list_sep($c) . ", " . gen($c, $n) . ")}";
+    }
+    if ($n->{"k"} eq "cast" && $n->{"sig"} eq "\$" && $n->{"e"}->{"k"} eq "un" && $n->{"e"}->{"op"} eq "\\") {
+        my $in = $n->{"e"}->{"e"};
+        mark_text($in);
+        return "\${" . (P2S::Analyze::arg_count($in) == 1 || $in->{"k"} eq "paren" ? gen($c, $in) : "scalar(" . gen($c, $in) . ")") . "}";
+    }
+    return "\${" . gen($c, $n) . "}";
+}
+
+func case_fn($op) { return $op eq "L" || $op eq "F" ? "lc" : $op eq "U" ? "uc" : $op eq "Q" ? "core::quotemeta" : $op eq "u" ? "ucfirst" : "lcfirst"; }
+
+# from piece $i up to the \E that ends the group: [text, next piece]
+func build($c, $l, $i, $inner, $repl) {
+    my $out = "";
+    my $n = scalar(@{$l});
+    my $one = "";
+    while ($i < $n) {
+        my $p = $l->[$i];
+        my $t = "";
+        if ($p->{"op"}) {
+            my $o = $p->{"op"};
+            if ($o eq "E") { $i++; if ($inner) { return [$out, $i]; } next; }
+            if ($o eq "u" || $o eq "l") { $one = $o; $i++; next; }
+            my $r = build($c, $l, $i + 1, 1, $repl);
+            $i = $r->[1];
+            $t = "\${" . case_fn($o) . "(\"" . $r->[0] . "\")}";
+            if ($one ne "") { $t = "\${" . case_fn($one) . "(" . case_fn($o) . "(\"" . $r->[0] . "\"))}"; $one = ""; }
+            $out .= $t;
+            next;
+        }
+        if ($p->{"n"}) {
+            $t = interp_node($c, $p->{"n"});
+            if ($one ne "") { $t = "\${" . case_fn($one) . "(\"" . $t . "\")}"; $one = ""; }
+        } else {
+            my $s = $p->{"t"};
+            if ($one ne "") { $s = ($one eq "u" ? ucfirst($s) : lcfirst($s)); $one = ""; }
+            $t = esc_text($c, $s, $repl);
+            if ($inner) { $t =~ s/(?<!\\)"/\\"/g; }
+        }
+        $out .= $t;
+        $i++;
+    }
+    return [$out, $i];
+}
+
+func string_text($c, $parts, $repl) { my $r = build($c, pieces($parts), 0, 0, $repl); return $r->[0]; }
+
+func gen_str($c, $n) {
+    my $t = $n->{"tok"};
+    if (!$t->{"interp"}) {
+        if ($t->{"op"} eq "" && $t->{"body"} =~ /^(?:[^\\]|\\.)$/) {
+            # one character in single quotes is a character code in Strada
+            my $b = $t->{"body"} eq "\\'" ? "'" : $t->{"body"};
+            if ($b eq "\\" || $b eq "\\\\") { return "\"\\\\\""; }
+            if (length($b) == 2) { return "'" . $b . "'"; }
+            return "\"" . ($b eq "\"" || $b eq "\$" || $b eq "@" ? "\\" : "") . keep_lines($b) . "\"";
+        }
+        return ($t->{"op"} eq "q" ? "q" : "") . $t->{"open"} . keep_lines($t->{"body"}) . $t->{"close"};
+    }
+    return ($t->{"op"} eq "qq" ? "qq" : "") . $t->{"open"} . string_text($c, $n->{"parts"}, 0) . $t->{"close"};
+}
+
+func gen_hd($c, $n) {
+    my $t = $n->{"tok"};
+    $t->{"out"} = $t->{"quote"} eq "\"" ? string_text($c, $n->{"parts"}, 0) : keep_lines($t->{"body"});
+    return "\x03" . $t->{"id"} . "\x04";
+}
+
+# ---- patterns ----
+
+func re_simple($t) { return $t =~ /^\$[A-Za-z_]\w*$/ || $t =~ /^\$[A-Za-z_]\w*(?:->)?(?:(?:->)?(?:\{(?:\w+|\$\w+|"[^"\\]*")\}|\[(?:-?\d+|\$\w+)\]))+$/ ? 1 : 0; }
+
+func re_text($c, $parts) {
+    my $out = "";
+    my $n = scalar(@{$parts});
+    for (my $i = 0; $i < $n; $i++) {
+        my $p = $parts->[$i];
+        if (!$p->{"n"}) { my $s = $p->{"t"}; $s =~ s/\\z/\\z/g; $out .= keep_lines($s); next; }
+        my $x = $p->{"n"};
+        my $t = is_arrayish($x) ? "join(" . list_sep($c) . ", " . gen($c, $x) . ")" : gen($c, $x);
+        my $next = $i + 1 < $n ? substr($parts->[$i + 1]->{"t"} // "\$", 0, 1) : "";
+        if ($t !~ /^\$[A-Za-z_]\w*$/ && re_simple($t) && $next !~ /^[\[\{\-]/) { $out .= $t; next; }
+        if ($t =~ /^\$([A-Za-z_]\w*)$/ && $1 ne "_") {
+            my $nm = $1;
+            $out .= $next =~ /^[\w\[\{:\-]/ ? "\${" . $nm . "}" : "\$" . $nm;
+            next;
+        }
+        $c->{"rxn"}++;
+        my $v = "rx" . $c->{"rxn"};
+        push(@{$c->{"pre"}}, "my \$" . $v . " = " . $t . ";");
+        $out .= "\${" . $v . "}";
+    }
+    return $out;
+}
+
+func flags_ok($c, $n, $f) {
+    if ($f =~ /c/ && $n->{"k"} eq "match") { warn_at($c, $n, "the /c flag and pos() are not supported"); }
+    $f =~ s/[oacpdul]//g;
+    return $f;
+}
+
+func gen_match($c, $n) {
+    my $t = $n->{"tok"};
+    my $f = flags_ok($c, $n, $t->{"flags"});
+    if ($t->{"body"} =~ /\\G/) { warn_at($c, $n, "\\G in a pattern needs pos(), which is not supported"); }
+    my $o = $t->{"open"};
+    my $b = re_text($c, $n->{"parts"});
+    if ($t->{"body"} eq "" && !$n->{"splitarg"}) { warn_at($c, $n, "an empty pattern means the last successful pattern in Perl"); }
+    if ($n->{"k"} eq "qr") { return "qr" . ($o eq "'" ? "/" : $o) . $b . ($o eq "'" ? "/" : $t->{"close"}) . $f; }
+    if (substr($t->{"t"}, 0, 1) eq "/") { return "/" . $b . "/" . $f; }
+    if ($o eq "'" || $o eq "?" || $o eq ";" || $o eq "\"" || $o eq "%" || $o eq "~" || $o eq "^" || $o eq "." || $o eq ":" || $o eq "=" || $o eq "*" || $o eq "&" || $o eq "-" || $o eq "+") { return "m{" . $b . "}" . $f; }
+    if (!$n->{"bound"} && $o ne "{" && $o ne "!") { return "m{" . $b . "}" . $f; }
+    return "m" . $o . $b . $t->{"close"} . $f;
+}
+
+func gen_subst($c, $n) {
+    my $t = $n->{"tok"};
+    my $fl = $t->{"flags"};
+    if ($fl =~ /e.*e/) { warn_at($c, $n, "s///ee evaluates a string as code, which is not supported"); }
+    $fl =~ s/[oacpdul]//g;
+    my $b = re_text($c, $n->{"parts"});
+    my $o = $t->{"open"};
+    my $cl = $t->{"close"};
+    my $o2 = $t->{"open2"};
+    my $cl2 = $t->{"close2"};
+    my $r;
+    if ($n->{"code"}) {
+        my @l = @{$n->{"code"}->{"kids"}};
+        $r = "";
+        foreach my $st (@l) { $r .= ws_text(toks($c)->[$st->{"a"}]) . gen_stmt($c, $st); }
+        $r = trim(keep_lines($r));
+        if ($r =~ /;$/ && scalar(@l) == 1) { $r =~ s/;$//; }
+        if (scalar(@l) > 1) { $r = "do { " . $r . " }"; }
+        if ($o ne "{" && (index($r, $o) >= 0 || $o eq "'" )) { $o = "{"; $cl = "}"; $o2 = "{"; $cl2 = "}"; if (index($b, "{") >= 0 && $b !~ /^[^{}]*(?:\{[^{}]*\}[^{}]*)*$/) { warn_at($c, $n, "check the braces in this substitution"); } }
+        elsif ($o eq "{") { $o2 = "{"; $cl2 = "}"; }
+    } else {
+        $r = string_text($c, $n->{"parts2"}, 1);
+        if (!$t->{"interp"}) { $r =~ s/\$/\\\$/g; }
+        # code that came into the replacement may hold the delimiter
+        if ($o ne "{" && index($t->{"body2"}, $o) < 0 && index($r, $o) >= 0) { $o = "{"; $cl = "}"; $o2 = "{"; $cl2 = "}"; }
+    }
+    if ($o ne "/" && index("{([<!|,#", $o) < 0) { $o = "{"; $cl = "}"; $o2 = "{"; $cl2 = "}"; }
+    if ($o eq $cl) { return "s" . $o . $b . $o . $r . $o . $fl; }
+    return "s" . $o . $b . $cl . $o2 . $r . $cl2 . $fl;
+}
+
+# Runs $f; when a pattern in it needed a variable of its own, the text becomes
+# a do block that sets it first.
+func with_pre($c, $f) {
+    my $save = $c->{"pre"};
+    $c->{"pre"} = [];
+    my $t = $f->();
+    my $l = $c->{"pre"};
+    $c->{"pre"} = $save;
+    if (scalar(@{$l})) { return "do { " . join(" ", @{$l}) . " " . $t . "; }"; }
+    return $t;
+}
+
+# ---- truth values that are printed ----
+
+func is_bool($n) {
+    my $k = $n->{"k"};
+    if ($k eq "bin") { return index(" == != < > <= >= eq ne lt gt le ge ", " " . $n->{"op"} . " ") >= 0 ? 1 : 0; }
+    if ($k eq "un") { return $n->{"op"} eq "!" || $n->{"op"} eq "not" ? 1 : 0; }
+    if ($k eq "call") { return $n->{"name"} eq "defined" || $n->{"name"} eq "exists" ? 1 : 0; }
+    return 0;
+}
+
+func mark_text($n) {
+    if (!$n) { return; }
+    my $k = $n->{"k"};
+    if ($k eq "paren") { mark_text($n->{"e"}); }
+    elsif ($k eq "list") { foreach my $x (@{$n->{"kids"}}) { mark_text($x); } }
+    elsif ($k eq "tern") { mark_text($n->{"x"}); mark_text($n->{"y"}); }
+    elsif (is_bool($n)) { $n->{"text"} = 1; }
+}
+
+# ---- nodes ----
+
+func gen($c, $n) {
+    my $t = gen0($c, $n);
+    if ($n->{"text"}) { return p5($c, "truth") . "(" . $t . ")"; }
+    return $t;
+}
+
+func gen0($c, $n) {
+    my $k = $n->{"k"};
+    if ($k eq "var") { return gen_var($c, $n); }
+    if ($k eq "str") { return gen_str($c, $n); }
+    if ($k eq "num") { return gen_num($c, $n); }
+    if ($k eq "key" || $k eq "idx") { return gen_elem($c, $n); }
+    if ($k eq "bkey") { return $n->{"name"}; }
+    if ($k eq "meth") { return gen_meth($c, $n); }
+    if ($k eq "call") { return gen_call($c, $n); }
+    if ($k eq "asg") { return gen_asg($c, $n); }
+    if ($k eq "bin") { return gen_bin($c, $n); }
+    if ($k eq "un") { return gen_un($c, $n); }
+    if ($k eq "post") { return gen_post($c, $n); }
+    if ($k eq "bw") { return gen_bw($c, $n); }
+    if ($k eq "my") { return gen_my($c, $n); }
+    if ($k eq "local") { return gen_local($c, $n); }
+    if ($k eq "print") { return gen_print($c, $n); }
+    if ($k eq "mapg") { return gen_map($c, $n); }
+    if ($k eq "sort") { return gen_sort($c, $n); }
+    if ($k eq "hd") { return gen_hd($c, $n); }
+    if ($k eq "match" && !$n->{"splitarg"} && $n->{"want"} ne "b" && $n->{"want"} ne "v") { return with_pre($c, func () { return "\$_ =~ " . gen_match($c, $n); }); }
+    if ($k eq "match" || $k eq "qr") { return with_pre($c, func () { return gen_match($c, $n); }); }
+    if ($k eq "subst") { return with_pre($c, func () { return "\$_ =~ " . gen_subst($c, $n); }); }
+    if ($k eq "tr") { return gen_tr($c, $n); }
+    if ($k eq "qx") {
+        my $q = quote_dq($c, $n);
+        if ($q =~ /\$\{/ && $q =~ /"/) { foreach my $d ("|", "~", "^", "!") { if (index($q, $d) < 0) { return p5($c, "qx") . "(qq" . $d . $q . $d . ")"; } } }
+        return p5($c, "qx") . "(\"" . $q . "\")";
+    }
+    if ($k eq "qw") {
+        my $qt = $n->{"tok"}->{"t"};
+        if ($qt !~ /^qw[\(\[\{\/<]/ && $qt =~ /^qw\s*[^\s](.*).$/s) { my $qb = $1; $qt = $qb =~ /[()]/ ? "qw{" . $qb . "}" : "qw(" . $qb . ")"; }
+        return keep_lines($qt);
+    }
+    if ($k eq "rl") { return gen_rl($c, $n); }
+    if ($k eq "ft") { return gen_ft($c, $n); }
+    if ($k eq "anons") { return gen_anon($c, $n); }
+    if ($k eq "sub") { push(@{$c->{"subsout"}}, gen_sub($c, $n)); return ""; }
+    if ($k eq "evalb") { return gen_eval($c, $n); }
+    if ($k eq "evals") { return gen_evals($c, $n); }
+    if ($k eq "dob") { return gen_do($c, $n); }
+    if ($k eq "dofile") { return unsupported($c, $n, "do FILE"); }
+    if ($k eq "return") { return gen_return($c, $n); }
+    if ($k eq "jump") { return gen_jump($c, $n); }
+    if ($k eq "cast") { return gen_cast($c, $n); }
+    if ($k eq "pderef") { return gen_pderef($c, $n); }
+    if ($k eq "pslice") { return ($n->{"sig"} eq "%" ? kv_slice($c, $n, "\@{" . gen($c, $n->{"base"}) . "}") : "@{" . gen($c, $n->{"base"}) . "}" . ($n->{"br"} eq "[" ? "[" : "{") . key_text($c, $n->{"sub"}) . ($n->{"br"} eq "[" ? "]" : "}")); }
+    if ($k eq "slice") { return gen_slice($c, $n); }
+    if ($k eq "dyn") { return gen($c, $n->{"base"}) . "->(" . inner($c, $n) . ")"; }
+    if ($k eq "amp") { return gen_amp($c, $n); }
+    if ($k eq "ampc" && $n->{"isref"}) { return gen($c, $n->{"e"}); }
+    if ($k eq "ampc") { return $n->{"paren"} ? gen($c, $n->{"e"}) . "->(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")" : gen($c, $n->{"e"}) . "->(\@_)"; }
+    if ($k eq "indirect") { return class_name($c, $n->{"class"}) . "->" . $n->{"name"} . "(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")"; }
+    if ($k eq "anona") { return generic($c, $n); }
+    if ($k eq "block") { return gen_block($c, $n, 0); }
+    if ($k eq "globslot") { if ($n->{"base"}->{"k"} eq "var" && $n->{"base"}->{"name"} =~ /^STD/) { return $n->{"base"}->{"name"}; } return unsupported($c, $n, "a glob slot (*name{THING})"); }
+    if ($k eq "expr" || $k eq "if" || $k eq "while" || $k eq "foreach" || $k eq "cfor" || $k eq "bare" || $k eq "lexsub" || $k eq "given" || $k eq "when" || $k eq "default" || $k eq "label" || $k eq "try" || $k eq "yada" || $k eq "empty") { return gen_stmt($c, $n); }
+    return generic($c, $n);
+}
+
+func unsupported($c, $n, $what) {
+    warn_at($c, $n, $what . " is not supported: this throws when it is reached");
+    my $w = $what;
+    $w =~ s/(["\\\$@])/\\$1/g;
+    return p5($c, "unsupported") . "(\"" . $w . "\")";
+}
+
+func quote_dq($c, $n) {
+    my $t = string_text($c, $n->{"parts"}, 0);
+    $t =~ s/(?<!\\)"/\\"/g;
+    # quotes inside \${...} are code and stay
+    if ($t =~ /\$\{/) { $t = string_text($c, $n->{"parts"}, 0); }
+    return $t;
+}
+
+func gen_num($c, $n) {
+    my $t = toks($c)->[$n->{"a"}]->{"t"};
+    if ($t =~ /^0[xX].*[pP]/) {
+        $t =~ s/_//g;
+        $t =~ /^0[xX]([0-9a-fA-F]*)(?:\.([0-9a-fA-F]*))?[pP]([+-]?\d+)$/;
+        my $w = $1;
+        my $f = $2 // "";
+        my $e = $3;
+        my $v = hex($w ne "" ? $w : "0");
+        my $s = 1;
+        foreach my $d (split(//, $f)) { $s = $s / 16; $v += hex($d) * $s; }
+        $v = $v * (2 ** $e);
+        return "" . $v;
+    }
+    if ($t =~ /^0[oO](.*)/) { return "0" . $1; }
+    if ($t =~ /\.$/) { return $t . "0"; }
+    if ($t =~ /^0_?[0-7_]+$/) { return $t; }
+    return $t;
+}
+
+# ---- variables ----
+
+func plain_name($c, $n) {
+    my $d = $n->{"decl"};
+    my $name = $n->{"name"};
+    if (!$d && $n->{"key"} && $c->{"impvar"}->{$n->{"key"}}) { return $c->{"impvar"}->{$n->{"key"}} . "::" . $name; }
+    if ($d) {
+        if ($d->{"new"}) { return $d->{"new"}; }
+        if ($d->{"word"} eq "our" && $d->{"pkg"} ne ($n->{"inpkg"} // $d->{"pkg"})) { return $d->{"pkg"} . "::" . $name; }
+        return $name;
+    }
+    if ($name =~ /^::(.*)/) { return "main::" . $1; }
+    if ($name =~ /'/) { return $name; }
+    return $name;
+}
+
+func special_var($c, $n) {
+    my $s = $n->{"sig"};
+    my $x = $n->{"name"};
+    if ($s eq "\$") {
+        if ($x eq "@") { return $c->{"errvar"} ? "\$" . $c->{"errvar"} : "\$" . p5($c, "err"); }
+        if ($x eq "\$") { return "core::getpid()"; }
+        if ($x eq "/") { return "\$" . p5($c, "RS"); }
+        if ($x eq ".") { return "\$" . p5($c, "NR"); }
+        if ($x eq "?") { return "\$" . p5($c, "CHILD"); }
+        if ($x eq "\"") { return "\$" . p5($c, "LIST_SEP"); }
+        if ($x eq ",") { warn_at($c, $n, "\$, does not change what print writes"); return "\$" . p5($c, "OFS"); }
+        if ($x eq "\\") { warn_at($c, $n, "\$\\ does not change what print writes"); return "\$" . p5($c, "ORS"); }
+        if ($x eq ";") { return "\"\\x1c\""; }
+        if ($x eq "|") { return "1"; }
+        if ($x eq "^W") { return "0"; }
+        if ($x eq "^O") { return p5($c, "osname") . "()"; }
+        if ($x eq "^T") { return p5($c, "start_time") . "()"; }
+        if ($x eq "^X") { return "\"perl\""; }
+        if ($x eq "]") { return "5.038"; }
+        if ($x eq "^V") { return "\"v5.38.0\""; }
+        if ($x eq "<") { return "core::getuid()"; }
+        if ($x eq ">") { return "core::geteuid()"; }
+        if ($x eq "(") { return "core::getgid()"; }
+        if ($x eq ")") { return "core::getegid()"; }
+        if ($x eq "`" || $x eq "'" || $x eq "+" || $x eq "^N" || $x eq "~" || $x eq "^" || $x eq "=" || $x eq "-" || $x eq "%" || $x eq ":" || $x =~ /^\^/) { return unsupported($c, $n, "the variable \$" . $x); }
+    }
+    if ($x eq "ENV" && $s eq "%") { return "%{core::environ()}"; }
+    if ($x eq "+" && $s eq "%") { return "%{named_captures()}"; }
+    if (($x eq "+" || $x eq "-") && $s eq "@") { return unsupported($c, $n, "@" . $x); }
+    if ($x eq "INC" || $x eq "SIG") { return unsupported($c, $n, $s . $x); }
+    return "";
+}
+
+func gen_var($c, $n) {
+    my $x = $n->{"name"};
+    if ($n->{"sig"} eq "*") {
+        if ($x =~ /^STD(?:IN|OUT|ERR)$/) { return $x; }
+        if ($c->{"fhs"}->{$x}) { return fh_name($c, $x); }
+        return unsupported($c, $n, "the glob *" . $x);
+    }
+    if ($x !~ /^\w+$/ || $x eq "ENV" || $x eq "INC" || $x eq "SIG") {
+        my $t = special_var($c, $n);
+        if ($t ne "") { return $t; }
+    }
+    if ($x eq "_" && $n->{"sig"} eq "@" && !$c->{"insub"} && !$n->{"insub"}) { return "()"; }
+    if ($x eq "ARGV" && $n->{"sig"} eq "\$" && !$n->{"vk"}) { return "\$" . p5($c, "argv_name"); }
+    if ($x eq "AUTOLOAD" && !$n->{"decl"}) { return "\$AUTOLOAD"; }
+    if ($x =~ /::$/) { return unsupported($c, $n, "a symbol table (" . $x . ")"); }
+    return $n->{"sig"} . plain_name($c, $n);
+}
+
+func key_text($c, $s) {
+    if (!$s) { return ""; }
+    if ($s->{"k"} eq "bkey") { return $s->{"name"} =~ /^-/ ? "\"" . $s->{"name"} . "\"" : $s->{"name"}; }
+    return gen($c, $s);
+}
+
+func key_value($c, $s) {
+    if ($s->{"k"} eq "bkey") { return "\"" . $s->{"name"} . "\""; }
+    return gen($c, $s);
+}
+
+func gen_elem($c, $n) {
+    my $b = $n->{"base"};
+    if (!$n->{"arrow"} && $b->{"k"} eq "var") {
+        my $x = $b->{"name"};
+        if ($n->{"k"} eq "key") {
+            if ($x eq "ENV") { return "core::getenv(" . key_value($c, $n->{"sub"}) . ")"; }
+            if ($x eq "+") { return "named_captures()->{" . key_text($c, $n->{"sub"}) . "}"; }
+            if ($x eq "INC") { return unsupported($c, $n, "%INC"); }
+            if ($x eq "SIG") { my $kt = key_value($c, $n->{"sub"}); if ($kt =~ /__WARN__/) { return "\$" . p5($c, "on_warn"); } if ($kt =~ /__DIE__/) { return "\$" . p5($c, "on_die"); } return unsupported($c, $n, "reading %SIG"); }
+            if ($x eq "!") { return unsupported($c, $n, "%!"); }
+            if ($x =~ /::$/) { return unsupported($c, $n, "a symbol table"); }
+        }
+        elsif ($x eq "+" || $x eq "-") { return unsupported($c, $n, "@" . $x . " (match offsets)"); }
+    }
+    my $base = gen($c, $b);
+    my $open = $n->{"k"} eq "key" ? "{" : "[";
+    my $close = $n->{"k"} eq "key" ? "}" : "]";
+    my $s = $n->{"sub"};
+    my $in;
+    if ($n->{"k"} eq "key" && $s->{"k"} eq "list") { $in = "join(\"\\x1c\", " . gen($c, $s) . ")"; }
+    else {
+        $in = key_text($c, $s);
+        if ($s && $s->{"k"} ne "bkey") { $in = ws_text(toks($c)->[$s->{"a"}]) . $in . ws_text(toks($c)->[$n->{"b"}]); }
+    }
+    # white space in front of the bracket (a chain over several lines)
+    my $bt = toks($c)->[$b->{"b"} + 1];
+    my $gap = $n->{"arrow"} ? ws_text($bt) . "->" : "";
+    return $base . $gap . $open . $in . $close;
+}
+
+func inner($c, $n) { return $n->{"sub"} ? gen($c, $n->{"sub"}) : ""; }
+
+func gen_slice($c, $n) {
+    my $b = $n->{"base"};
+    my $t = gen($c, $b);
+    if ($n->{"sig"} eq "%") { return kv_slice($c, $n, "@" . substr($t, 1)); }
+    return $t . ($n->{"br"} eq "[" ? "[" : "{") . ($n->{"sub"} ? key_text($c, $n->{"sub"}) : "()") . ($n->{"br"} eq "[" ? "]" : "}");
+}
+
+# %h{LIST}, %a[LIST]
+func kv_slice($c, $n, $base) {
+    my $o = $n->{"br"} eq "[" ? "[" : "{";
+    my $cl = $n->{"br"} eq "[" ? "]" : "}";
+    my $el = $base =~ /^\@\{(.*)\}$/ ? $1 . "->" : "\$" . substr($base, 1);
+    return "(map { \$_ => " . $el . $o . "\$_" . $cl . " } (" . ($n->{"sub"}->{"k"} eq "bkey" ? "\"" . $n->{"sub"}->{"name"} . "\"" : gen($c, $n->{"sub"})) . "))";
+}
+
+func gen_cast($c, $n) {
+    my $e = $n->{"e"};
+    my $s = $n->{"sig"};
+    if ($s eq "*") {
+        if ($e->{"k"} eq "str" || $e->{"k"} eq "var") { return unsupported($c, $n, "a symbolic glob"); }
+        return unsupported($c, $n, "a glob");
+    }
+    if ($e->{"k"} eq "str" || $e->{"k"} eq "hd") { return unsupported($c, $n, "a symbolic reference"); }
+    if ($n->{"br"}) { return $s . "{" . ($e->{"k"} eq "block" ? substr(gen_block($c, $e, 0), 1) : ws_text(toks($c)->[$e->{"a"}]) . gen($c, $e) . "}"); }
+    if ($e->{"k"} eq "cast" || $e->{"k"} eq "var" && $e->{"name"} !~ /^\w+$/) { return $s . "{" . gen($c, $e) . "}"; }
+    return $s . gen($c, $e);
+}
+
+func gen_pderef($c, $n) {
+    my $t = gen($c, $n->{"base"});
+    return $n->{"sig"} . "{" . $t . "}";
+}
+
+func class_name($c, $w) {
+    if ($w =~ /^::(.*)/) { return $1; }
+    return $c->{"classmap"}->{$w} // $w;
+}
+
+func gen_bw($c, $n) {
+    my $w = $n->{"name"};
+    if ($w =~ /^(.+)::$/) { my $p = $1; if ($n->{"cls"}) { return class_name($c, $p); } return "\"" . $p . "\""; }
+    if ($n->{"cls"}) { return class_name($c, $w); }
+    my $nx = toks($c)->[$n->{"b"} + 1];
+    if ($nx && $nx->{"t"} eq "=>") { return $w =~ /::/ ? "\"" . $w . "\"" : $w; }
+    if ($w =~ /^STD(?:IN|OUT|ERR)$/) { return $w; }
+    if ($c->{"fhs"}->{$w}) { return fh_name($c, $w); }
+    if ($w eq "DATA" || $w eq "ARGV") { return "\$" . $w; }
+    if (defined($c->{"consts"}->{$c->{"pkg"} . "::" . $w})) { return $c->{"consts"}->{$c->{"pkg"} . "::" . $w} eq "c" ? $w : $w . "()"; }
+    if (defined($c->{"consts"}->{$w})) { return $c->{"consts"}->{$w} eq "c" ? $w : $w . "()"; }
+    if ($c->{"imp"}->{$w}) { return imported($c, $n, $w, undef); }
+    if ($w eq "write" && !$c->{"subs"}->{$c->{"pkg"} . "::write"}) { return unsupported($c, $n, "write (a format)"); }
+    if ($w =~ /^(.*)::([a-z_]\w*)$/) { my $m = $1; my $f = $2; if (P2S::Convert::knows_names($m)) { $c->{"qual"} = 1; return imported2($c, $n, $m, $f); } }
+    if ($w =~ /^[a-z_]\w*$/ && !$n->{"cls"}) { return $w . "()"; }
+    if ($w =~ /::$/) { return "\"" . substr($w, 0, length($w) - 2) . "\""; }
+    if ($w =~ /::[a-z_]\w*$/ && $c->{"subs"}->{$w}) { return $w . "()"; }
+    if ($w =~ /^POSIX::(\w+)$/) { return imported_name($c, "POSIX", $1) . "()"; }
+    if ($w =~ /::[a-z_]\w*$/) { return $w . "()"; }
+    if ($w eq "_") { return unsupported($c, $n, "the file handle _"); }
+    return "\"" . $w . "\"";
+}
+
+# ---- my, local, assignment ----
+
+func hoist($c, $d) {
+    # a variable that has to live at file level
+    if ($d->{"hoisted"}) { return; }
+    $d->{"hoisted"} = 1;
+    my $key = $d->{"sig"} . $d->{"name"};
+    my $nm = $d->{"name"};
+    my $i = 2;
+    while ($c->{"filevars"}->{$d->{"sig"} . $nm}) { $nm = $d->{"name"} . "_" . $i; $i++; }
+    $c->{"filevars"}->{$d->{"sig"} . $nm} = 1;
+    if ($nm ne $d->{"name"}) { $d->{"new"} = $nm; }
+}
+
+func hoist_text($d) { return "my " . $d->{"sig"} . ($d->{"new"} // $d->{"name"}) . ";"; }
+
+func gen_my($c, $n) {
+    my @ds = @{$n->{"ds"} // []};
+    if ($n->{"word"} eq "state") {
+        # the variable moved to file level; a value is set there once
+        return gen($c, $n->{"e"});
+    }
+    if ($n->{"word"} eq "our") {
+        foreach my $d (@ds) { need_our($c, $d->{"pkg"}, $d->{"sig"}, $d->{"name"}); }
+        return gen($c, $n->{"e"});
+    }
+    if (scalar(@ds) && $ds[0]->{"cross"}) {
+        return gen($c, $n->{"e"});
+    }
+    my $e = $n->{"e"};
+    return "my " . gen($c, $e);
+}
+
+func need_our($c, $pkg, $sig, $name) {
+    if ($name =~ /::/) { return; }
+    my $k = $pkg . " " . $sig . $name;
+    if ($c->{"ours"}->{$k}) { return; }
+    $c->{"ours"}->{$k} = 1;
+    push(@{$c->{"ourlist"}->{$pkg}}, "our " . $sig . $name . ";");
+}
+
+func target_special($c, $l) {
+    # what kind of assignment target needs a call instead: [kind, node]
+    if ($l->{"k"} eq "local") { return target_special($c, $l->{"e"}); }
+    if ($l->{"k"} eq "var" && $l->{"sig"} eq "\$" && $l->{"name"} eq "|") { return "flush"; }
+    if ($l->{"k"} eq "var" && $l->{"sig"} eq "\$" && $l->{"name"} eq "!") { return "errno"; }
+    if ($l->{"k"} eq "var" && $l->{"sig"} eq "\$#") { return "last"; }
+    if ($l->{"k"} eq "cast" && $l->{"sig"} eq "\$#") { return "last"; }
+    if ($l->{"k"} eq "key" && !$l->{"arrow"} && $l->{"base"}->{"k"} eq "var") {
+        if ($l->{"base"}->{"name"} eq "ENV") { return "env"; }
+        if ($l->{"base"}->{"name"} eq "SIG") { return key_value($c, $l->{"sub"}) =~ /__(?:WARN|DIE)__/ ? "" : "sig"; }
+    }
+    if ($l->{"k"} eq "var" && $l->{"sig"} eq "\$" && $l->{"name"} eq ";") { return "subsep"; }
+    if ($l->{"k"} eq "var" && $l->{"sig"} eq "\$" && $l->{"name"} =~ /^(?:\^[WTX]|[<>()])$/) { return "fixed"; }
+    if ($l->{"k"} eq "slice" && $l->{"sig"} eq "%") { return "kv"; }
+    if ($l->{"k"} eq "call" && $l->{"name"} eq "vec") { return "vec"; }
+    if (($l->{"k"} eq "var" && $l->{"sig"} eq "*") || ($l->{"k"} eq "cast" && $l->{"sig"} eq "*")) { return "glob"; }
+    return "";
+}
+
+func gen_asg($c, $n) {
+    my $l = $n->{"l"};
+    my $r = $n->{"r"};
+    if ($l->{"k"} eq "tern" && $n->{"op"} eq "=" && ($l->{"x"}->{"k"} eq "asg" || $l->{"y"}->{"k"} eq "asg")) {
+        # C ? $a = 1 : $b = 2; Perl reads (C ? ($a = 1) : $b) = 2, so the
+        # variable assigned in a branch gets the last value
+        my $xx = $l->{"x"};
+        my $yy = $l->{"y"};
+        while ($xx->{"k"} eq "asg" && $xx->{"op"} eq "=" && (pure($xx->{"r"}) || $xx->{"r"}->{"k"} eq "var")) { $xx = $xx->{"l"}; }
+        while ($yy->{"k"} eq "asg" && $yy->{"op"} eq "=" && (pure($yy->{"r"}) || $yy->{"r"}->{"k"} eq "var")) { $yy = $yy->{"l"}; }
+        if ($xx->{"k"} ne "asg" && $yy->{"k"} ne "asg") {
+            return "(" . gen($c, $l->{"c"}) . " ? " . gen($c, $xx) . " : " . gen($c, $yy) . ") = " . gen($c, $r);
+        }
+    }
+    my $sp = target_special($c, $l);
+    if ($sp ne "") {
+        my $op = $n->{"op"};
+        my $loc = $l->{"k"} eq "local" ? 1 : 0;
+        if ($loc) { $l = $l->{"e"}; }
+        if ($sp eq "vec") { return "core::vec_set(" . gen($c, $l->{"args"}) . ", " . gen($c, $r) . ")"; }
+        if ($sp eq "subsep") { return unsupported($c, $n, "setting \$;"); }
+        if ($sp eq "fixed") {
+            if ($l->{"name"} !~ /^\^/) { return unsupported($c, $n, "setting \$" . $l->{"name"}); }
+            if ($l->{"name"} ne "^W") { warn_at($c, $n, "\$" . $l->{"name"} . " cannot be set"); }
+            return $n->{"want"} eq "v" && pure($r) ? "" : gen($c, $r);
+        }
+        if ($sp eq "kv") { return unsupported($c, $n, "assigning to %h{...}"); }
+        if ($sp eq "glob") { my $g = $op eq "=" ? glob_assign($c, $n, $l, $r, $loc) : ""; if ($g ne "") { return $g; } }
+        if ($sp eq "flush") { return "core::autoflush(" . ($c->{"selects"} ? "select()" : "STDOUT") . ", " . gen($c, $r) . ")"; }
+        if ($sp eq "errno") { warn_at($c, $n, "\$! cannot be set"); return gen($c, $r); }
+        if ($sp eq "last") {
+            my $a = $l->{"k"} eq "var" ? "\\\@" . plain_name($c, $l) : gen($c, $l->{"e"});
+            return p5($c, "set_last") . "(" . $a . ", " . gen($c, $r) . ")";
+        }
+        if ($sp eq "env") {
+            my $k = key_value($c, $l->{"sub"});
+            if ($loc) { return p5($c, "local_env") . "(" . $k . ", " . gen($c, $r) . ")" . (warn_at($c, $n, "local \$ENV{...}: the old value does not come back by itself") // ""); }
+            my $v = gen($c, $r);
+            if ($op ne "=") { $v = "core::getenv(" . $k . ") " . substr($op, 0, length($op) - 1) . " (" . $v . ")"; }
+            return "core::setenv(" . $k . ", " . $v . ")";
+        }
+        if ($sp eq "sig") {
+            if ($loc) { warn_at($c, $n, "local \$SIG{...}: the handler stays installed when the block ends"); }
+            return "core::signal(" . key_value($c, $l->{"sub"}) . ", " . gen($c, $r) . ")";
+        }
+        return unsupported($c, $n, "assigning to a glob");
+    }
+    if ($n->{"op"} eq "=" && $l->{"k"} eq "idx" && $l->{"base"}->{"k"} eq "var" && $l->{"base"}->{"name"} eq "_" && !$l->{"arrow"}) {
+        warn_at($c, $n, "assigning to \$_[...] does not change the caller's variable");
+    }
+    my $lt = $l->{"k"} eq "var" || $l->{"k"} eq "local" || $l->{"k"} eq "key" || $l->{"k"} eq "idx" || $l->{"k"} eq "call" || $l->{"k"} eq "cast" || $l->{"k"} eq "paren" ? gen($c, $l) : "";
+    if ($l->{"k"} eq "local" && index($lt, "P5::unsupported(") >= 0 || $l->{"k"} eq "paren" && $lt =~ /^\((?:.*, )?P5::unsupported\(/) { return unsupported($c, $n, "assigning to this"); }
+    if (index($lt, "P5::unsupported(") == 0) { return $lt; }
+    if ($n->{"want"} eq "b" && $r->{"k"} eq "rl" && !$r->{"plain"} && $n->{"loop"}) { return "defined(" . gen($c, $l) . " = " . gen($c, $r) . ")"; }
+    if ($n->{"loop"} && $r->{"k"} eq "call" && ($r->{"name"} eq "readdir" || $r->{"name"} eq "shift" && 0)) { return "defined(" . gen($c, $l) . " = " . gen($c, $r) . ")"; }
+    if ($l->{"k"} eq "my" && $l->{"word"} eq "state") { return state_init($c, $n); }
+    return generic($c, $n);
+}
+
+# *name = sub { ... } / \&other: a function that calls what the variable holds
+func glob_sub($c, $n, $l, $r, $loc) {
+    if ($l->{"k"} ne "var" || $n->{"op"} ne "=") { return ""; }
+    my $code = $r->{"k"} eq "anons" || ($r->{"k"} eq "un" && $r->{"op"} eq "\\" && $r->{"e"}->{"k"} eq "amp") ? 1 : 0;
+    if (!$code) { return ""; }
+    my $pkg = $c->{"pkg"};
+    my $nm = $l->{"name"};
+    if ($nm =~ /^(.*)::(\w+)$/) { $pkg = $1; $nm = $2; }
+    if ($pkg eq "") { $pkg = "main"; }
+    if ($c->{"subs"}->{$pkg . "::" . $nm}) { return ""; }
+    if (!$c->{"globsubs"}->{$pkg . "::" . $nm}) {
+        $c->{"globsubs"}->{$pkg . "::" . $nm} = 1;
+        need_our($c, $pkg, "\$", "code_" . $nm);
+        push(@{$c->{"subsout"}}, { pkg => $pkg, text => "func " . sub_word($c, $nm) . " { return \$" . $pkg . "::code_" . $nm . "->(\@_); }" });
+    }
+    return ($loc ? "local " : "") . "\$" . $pkg . "::code_" . $nm . " = " . gen($c, $r);
+}
+
+func glob_assign($c, $n, $l, $r, $loc) {
+    # any glob whose function names were found: a table of the functions
+    my $names = P2S::Convert::glob_names($l, $c->{"pkg"}, $c->{"loops"} // {});
+    my $any = "";
+    foreach my $f (@{$names}) { if ($c->{"globsubs"}->{$f} && $f =~ /^(.*)::\w+$/) { $any = $1; } }
+    if ($any eq "" || !(is_code($r) || $r->{"k"} eq "var" && $r->{"sig"} eq "\$" || $r->{"k"} eq "call" || $r->{"k"} eq "meth")) { return ""; }
+    my $key;
+    if ($l->{"k"} eq "var") { my $nm = $l->{"name"}; $nm =~ s/^.*:://; $key = "\"" . $nm . "\""; }
+    elsif (scalar(@{$names}) == 1) { my $nm = $names->[0]; $nm =~ s/^.*:://; $key = "\"" . $nm . "\""; }
+    else {
+        my $e = $l->{"e"};
+        if ($e->{"k"} eq "block") { $e = $e->{"kids"}->[0]->{"e"}; }
+        $key = gen($c, $e);
+        if ($key !~ /^\$\w+$/) { $key = "(split(\"::\", " . $key . "))[-1]"; }
+    }
+    return ($loc ? "local " : "") . "\$" . $any . "::glob_code{" . $key . "} = " . gen($c, $r);
+}
+
+func is_code($r) { return $r->{"k"} eq "anons" || ($r->{"k"} eq "un" && $r->{"op"} eq "\\" && $r->{"e"}->{"k"} eq "amp") ? 1 : 0; }
+
+func pure($n) {
+    # a value that can be made before the program starts
+    my $k = $n->{"k"};
+    if ($k eq "num" || $k eq "qw") { return 1; }
+    if ($k eq "bw") { return 0; }
+    if ($k eq "hd") { return 0; }
+    if ($k eq "str" || $k eq "qr") { return scalar(@{$n->{"kids"}}) == 0 ? 1 : 0; }
+    if ($k eq "un") { return $n->{"op"} ne "\\" && $n->{"op"} ne "++" && $n->{"op"} ne "--" && pure($n->{"e"}) ? 1 : 0; }
+    if ($k eq "paren" || $k eq "list" || $k eq "anona" || $k eq "anonh") {
+        foreach my $x (@{$n->{"kids"}}) { if ($x->{"k"} ne "bw" && !pure($x)) { return 0; } if ($x->{"k"} eq "bw" && !$x->{"fat"}) { return 0; } }
+        return 1;
+    }
+    if ($k eq "bin") { return index(" + - * / . x ** ", " " . $n->{"op"} . " ") >= 0 && pure($n->{"l"}) && pure($n->{"r"}) ? 1 : 0; }
+    if ($k eq "call") { return $n->{"name"} eq "undef" && !$n->{"args"} ? 1 : 0; }
+    return 0;
+}
+
+func state_init($c, $n) {
+    my $ds = $n->{"l"}->{"ds"};
+    if (pure($n->{"r"})) { $ds->[0]->{"init"} = gen($c, $n->{"r"}); return ""; }
+    $c->{"staten"}++;
+    my $f = "state_set" . $c->{"staten"};
+    if ($ds->[0]->{"inclosure"}) {
+        push(@{$c->{"insub"}->{"states"}}, { sig => "\$", name => $f, init => "0" });
+        return "if (!\$" . $f . ") { \$" . $f . " = 1; " . gen($c, $n->{"l"}->{"e"}) . " = " . gen($c, $n->{"r"}) . "; }";
+    }
+    push(@{$c->{"extra"}}, "my \$" . $f . " = 0;");
+    return "if (!\$" . $f . ") { \$" . $f . " = 1; " . gen($c, $n->{"l"}->{"e"}) . " = " . gen($c, $n->{"r"}) . "; }";
+}
+
+func gen_local($c, $n) {
+    my $e = $n->{"e"};
+    if ($e->{"k"} eq "slice" || $e->{"k"} eq "pslice") { return unsupported($c, $n, "local on a slice"); }
+    if ($e->{"k"} eq "var" && $e->{"name"} eq "ARGV" && $e->{"sig"} eq "@") { warn_at($c, $n, "local \@ARGV: the old list does not come back by itself"); return "\@ARGV"; }
+    if ($e->{"k"} eq "var" && $e->{"sig"} eq "*") { return "local \$" . $e->{"name"}; }
+    if ($e->{"k"} eq "paren" && $e->{"e"} && $e->{"e"}->{"k"} eq "list") {
+        # local ($., $@, $!): what Strada has as a variable
+        my @l = grep { $_ =~ /^[\$\@%]/ && $_ ne "\$!" && $_ !~ /P5::unsupported/ } map { gen($c, $_) } @{$e->{"e"}->{"kids"}};
+        if ($n->{"want"} eq "v" && scalar(grep { $_ =~ /^[\@%]/ } @l)) { return join("; ", map { "local " . $_; } @l); }
+        if (scalar(@l) < scalar(@{$e->{"e"}->{"kids"}})) { return scalar(@l) ? "local (" . join(", ", @l) . ")" : "1"; }
+    }
+    if ($e->{"k"} eq "var" && $e->{"sig"} eq "\$" && $e->{"name"} !~ /^\w/) {
+        my $t = special_var($c, $e);
+        if ($t !~ /^\$/ || $e->{"name"} eq "!") { return $n->{"want"} eq "v" ? "" : "undef"; }
+    }
+    if ($e->{"k"} eq "key" && $e->{"base"}->{"k"} eq "var" && ($e->{"base"}->{"name"} eq "ENV" || $e->{"base"}->{"name"} eq "SIG") && target_special($c, $e) ne "") { return unsupported($c, $n, "local on %" . $e->{"base"}->{"name"}); }
+    return "local " . gen($c, $e);
+}
+
+func gen_bin($c, $n) {
+    my $o = $n->{"op"};
+    my $l = $n->{"l"};
+    my $r = $n->{"r"};
+    if ($o eq "=~" || $o eq "!~") {
+        $r->{"bound"} = 1;
+        if ($r->{"k"} eq "match" || $r->{"k"} eq "subst") {
+            return with_pre($c, func () {
+                my $rt = $r->{"k"} eq "match" ? gen_match($c, $r) : gen_subst($c, $r);
+                if ($o eq "!~" && $r->{"k"} eq "subst") { return "!(" . gen($c, $l) . " =~ " . $rt . ")"; }
+                return gen($c, $l) . ws_text(toks($c)->[$l->{"b"} + 1]) . $o . " " . $rt;
+            });
+        }
+        return generic($c, $n);
+    }
+    if ($o eq ".") { mark_text($l); mark_text($r); }
+    if ($o eq "x") { mark_text($l); }
+    if ($o eq "~~") { return p5($c, "smartmatch") . "(" . ref_or_value($c, $l) . ", " . ref_or_value($c, $r) . ")"; }
+    if (($o eq ".." || $o eq "...") && $n->{"want"} ne "l" && $n->{"want"} ne "r" && $n->{"want"} ne "v") { return flip($c, $n); }
+    if ($o eq "...") { return gen($c, $l) . " .. " . gen($c, $r); }
+    if (($o eq "==" || $o eq "!=" || $o eq "+") && $l->{"k"} eq "var" && $l->{"name"} eq "!" ) { return "core::errno() " . $o . " " . gen($c, $r); }
+    if ($o eq "+" && $r->{"k"} eq "var" && $r->{"name"} eq "!") { return "core::errno()"; }
+    return generic($c, $n);
+}
+
+func flip($c, $n) {
+    # A .. B as a condition: true from A on until B
+    $c->{"flips"}++;
+    my @f;
+    foreach my $x ($n->{"l"}, $n->{"r"}) {
+        my $t = $x->{"k"} eq "num" ? "\$" . p5($c, "NR") . " == " . gen($c, $x) : gen($c, $x);
+        if ($x->{"k"} eq "num") { $c->{"rs"} = 1; }
+        push(@f, "func () { return " . $t . "; }");
+    }
+    return p5($c, "flip") . "(" . $c->{"flips"} . ", " . ($n->{"op"} eq "..." ? "1" : "0") . ", " . join(", ", @f) . ")";
+}
+
+func ref_or_value($c, $n) {
+    if (($n->{"k"} eq "var" || $n->{"k"} eq "cast") && ($n->{"sig"} eq "@" || $n->{"sig"} eq "%")) { return "\\" . gen($c, $n); }
+    if ($n->{"k"} eq "paren" || $n->{"k"} eq "qw") { return "[" . gen($c, $n) . "]"; }
+    return gen($c, $n);
+}
+
+func gen_un($c, $n) {
+    my $o = $n->{"op"};
+    my $e = $n->{"e"};
+    if ($o eq "++" || $o eq "--") { my $sp = target_special($c, $e); if ($sp eq "last") { return step_last($c, $e, $o); } if ($sp eq "flush") { return "core::autoflush(" . ($c->{"selects"} ? "select()" : "STDOUT") . ", 1)"; } if ($sp eq "env") { my $k = key_value($c, $e->{"sub"}); return "core::setenv(" . $k . ", core::getenv(" . $k . ") + 1)"; } }
+    if ($o eq "-" && $e->{"k"} eq "bw") {
+        my $nx = toks($c)->[$n->{"b"} + 1];
+        if (($nx && $nx->{"t"} eq "=>") ) { return "-" . $e->{"name"}; }
+        return "\"-" . $e->{"name"} . "\"";
+    }
+    if ($o eq "+" && ($e->{"k"} eq "anonh" || $e->{"k"} eq "paren")) { return gen($c, $e); }
+    if ($o eq "+") { return gen($c, $e); }
+    if ($o eq "\\") {
+        if ($e->{"k"} eq "var" && $e->{"sig"} eq "*") { return gen($c, $e); }
+        if ($e->{"k"} eq "asg") { return "\\(" . gen($c, $e) . ")"; }
+        if ($e->{"k"} eq "amp") {
+            my $q = $e->{"name"} =~ /::/ ? $e->{"name"} : $c->{"pkg"} . "::" . $e->{"name"};
+            if (!$c->{"subs"}->{$q} && !$c->{"globsubs"}->{$q} && !$c->{"imp"}->{$e->{"name"}} && ($e->{"name"} =~ /^\w+$/ && !$c->{"p"}->{"known"}->{$e->{"name"}} || $e->{"name"} =~ /^Exporter::/)) {
+                warn_at($c, $n, "the function " . $e->{"name"} . "() is not defined in this file: calling this reference throws");
+                return "func { return " . p5($c, "undefined") . "(\"" . $q . "\"); }";
+            }
+            return "\\&" . sub_name($c, $e->{"name"});
+        }
+        if ($e->{"k"} eq "ampc") { return gen($c, $e->{"e"}); }
+        if ($e->{"k"} eq "paren" && $e->{"e"} && $e->{"e"}->{"k"} eq "asg" && $e->{"e"}->{"l"}->{"k"} eq "my" && $e->{"e"}->{"l"}->{"e"}->{"k"} eq "var") {
+            if ($e->{"e"}->{"l"}->{"e"}->{"sig"} eq "\$") { return "\\(" . gen($c, $e->{"e"}) . ")"; }
+            return "do { " . gen($c, $e->{"e"}) . "; \\" . gen($c, $e->{"e"}->{"l"}->{"e"}) . "; }";
+        }
+        if ($e->{"k"} eq "paren" && $e->{"e"}) {
+            my $in = $e->{"e"};
+            my @l = map { "\\" . gen($c, $_) } ($in->{"k"} eq "list" ? @{$in->{"kids"}} : ($in));
+            if ($in->{"k"} ne "list" && P2S::Analyze::arg_count($in) == 0) { return "(map { my \$x = \$_; \\\$x; } " . gen($c, $in) . ")"; }
+            return "(" . join(", ", @l) . ")";
+        }
+    }
+    return generic($c, $n);
+}
+
+# $#a++ and $#{$r}--
+func step_last($c, $l, $o) {
+    my $a = $l->{"k"} eq "var" ? "\\\@" . plain_name($c, $l) : gen($c, $l->{"e"});
+    return p5($c, "set_last") . "(" . $a . ", " . gen($c, $l) . " " . substr($o, 0, 1) . " 1)";
+}
+
+func gen_post($c, $n) {
+    my $sp = target_special($c, $n->{"e"});
+    if ($sp eq "last") { return step_last($c, $n->{"e"}, $n->{"op"}); }
+    if ($sp eq "flush") { return "core::autoflush(" . ($c->{"selects"} ? "select()" : "STDOUT") . ", 1)"; }
+    if ($sp eq "env") { my $k = key_value($c, $n->{"e"}->{"sub"}); return "core::setenv(" . $k . ", core::getenv(" . $k . ") + 1)"; }
+    return generic($c, $n);
+}
+
+func gen_tr($c, $n) {
+    my $t = $n->{"tok"};
+    my $o = $t->{"open"};
+    my $f = $t->{"flags"};
+    if ($o eq "/" || $o eq "{" || $o eq "|" || $o eq "," || $o eq "#" || $o eq "!" || $o eq "(" || $o eq "[") {
+        return ($t->{"op"} eq "y" ? "y" : "tr") . $o . $t->{"body"} . $t->{"close"} . ($o ne $t->{"close"} ? $t->{"open2"} : "") . $t->{"body2"} . $t->{"close2"} . $f;
+    }
+    return "tr{" . $t->{"body"} . "}{" . $t->{"body2"} . "}" . $f;
+}
+
+# ---- input ----
+
+# a file handle named by a bareword is a package variable of the first package
+func fh_name($c, $w) {
+    my $home = $c->{"fhpkg"} // "main";
+    if ($c->{"pkg"} ne $home && $c->{"fhs"}->{$w} && !$c->{"imp"}->{$w} && $w !~ /::/) { return "\$" . $home . "::" . $w; }
+    return "\$" . $w;
+}
+
+func fh_text($c, $n) {
+    if ($n->{"fh"}) { return gen($c, $n->{"fh"}); }
+    my $in = $n->{"in"};
+    if ($in eq "STDIN") { return "STDIN"; }
+    if ($in =~ /^\w+$/) { return fh_name($c, $in); }
+    return $in;
+}
+
+func gen_rl($c, $n) {
+    my $in = $n->{"in"};
+    my $list = $n->{"want"} eq "l" ? 1 : 0;
+    if ($in eq "" || $in eq "ARGV") { return p5($c, $list ? "argv_lines" : "argv_line") . "()"; }
+    if ($in !~ /^\$?\w+$/) {
+        my $parts = P2S::Interp::split_text($c->{"p"}, $in, "str", "", $n->{"line"});
+        return p5($c, "glob") . "(\"" . string_text($c, $parts, 0) . "\")";
+    }
+    my $f = fh_text($c, $n);
+    if ($n->{"plain"} || $n->{"noline"}) { return $f =~ /::/ ? "core::readline(" . $f . ")" : "<" . $f . ">"; }
+    return p5($c, $list ? "lines" : "line") . "(" . $f . ")";
+}
+
+func gen_ft($c, $n) {
+    my $o = $n->{"op"};
+    my $e = $n->{"e"};
+    if ($e && $e->{"k"} eq "bw" && $e->{"name"} eq "_") { return unsupported($c, $n, "the file handle _ (the last file looked at)"); }
+    if ($o eq "t") { return "core::isatty(core::fileno(" . ($e ? gen($c, $e) : "STDIN") . "))"; }
+    my $a = $e ? gen($c, $e) : "\$_";
+    if (index("edfrwxlsz", $o) >= 0) { return "-" . $o . " " . $a; }
+    if ($o eq "M" || $o eq "A" || $o eq "C") { return p5($c, "file_age") . "(\"" . $o . "\", " . $a . ")"; }
+    return p5($c, "file_test") . "(\"" . $o . "\", " . $a . ")";
+}
+
+# ---- print ----
+
+func gen_print($c, $n) {
+    my $w = $n->{"word"};
+    my $a = $n->{"args"};
+    if ($w ne "printf") { mark_text($a); }
+    my $h = undef;
+    if ($n->{"hblock"}) {
+        my $st = $n->{"hblock"}->{"kids"};
+        $h = scalar(@{$st}) == 1 && $st->[0]->{"k"} eq "expr" ? gen($c, $st->[0]->{"e"}) : "do " . gen($c, $n->{"hblock"});
+        if ($h =~ /^"(STD\w+)"$/) { $h = $1; }
+        if ($h =~ /\?/) { $h = "(" . $h . ")"; }
+    }
+    elsif ($n->{"hword"}) { $h = $n->{"hword"} =~ /^STD(?:IN|OUT|ERR)$/ ? $n->{"hword"} : fh_name($c, $n->{"hword"}); }
+    elsif ($n->{"hnode"}) { $h = gen($c, $n->{"hnode"}); }
+    if (!$a) { return $w . "(" . ($h ? $h . ", " : "") . "\$_)"; }
+    if (!$h) {
+        # the first argument of a say or print can be taken for a handle
+        return generic($c, $n);
+    }
+    if ($h =~ /^STD/ && !$n->{"paren"}) { return $w . " " . $h . ws_text(toks($c)->[$a->{"a"}]) . gen($c, $a); }
+    my $sep = ws_text(toks($c)->[$a->{"a"}]);
+    return $w . "(" . $h . "," . ($sep eq "" ? " " : $sep) . gen($c, $a) . ")";
+}
+
+# ---- map, grep, sort ----
+
+func rest_text($c, $a, $from) {
+    # the arguments from number $from on, as written
+    my @k = @{$a->{"kids"}};
+    if ($from >= scalar(@k)) { return "()"; }
+    return gen_range($c, $k[$from]->{"a"}, $a->{"b"}, \@k, undef);
+}
+
+func gen_map($c, $n) {
+    my $w = $n->{"word"};
+    my $a = $n->{"args"};
+    if ($n->{"block"}) { return generic($c, $n); }
+    if (!$a || $a->{"k"} ne "list") { return generic($c, $n); }
+    my $f = gen($c, $a->{"kids"}->[0]);
+    my $r = rest_text($c, $a, 1);
+    if ($n->{"paren"}) { return $w . "({ " . $f . " } " . $r . ")"; }
+    return $w . " { " . $f . " } " . $r;
+}
+
+func gen_sort($c, $n) {
+    my $cmp = undef;
+    if ($n->{"cmpname"}) { $cmp = "{ " . sub_name($c, $n->{"cmpname"}) . "(\$a, \$b) }"; }
+    if ($n->{"cmpvar"}) { $cmp = "{ \$" . $n->{"cmpvar"} . "->(\$a, \$b) }"; }
+    if (!$cmp) {
+        if (!$n->{"block"} || !$n->{"args"}) { return generic($c, $n); }
+        return generic($c, $n);
+    }
+    my $a = $n->{"args"} ? gen($c, $n->{"args"}) : "()";
+    return $n->{"paren"} ? "sort(" . $cmp . " " . $a . ")" : "sort " . $cmp . " " . $a;
+}
+
+# ---- subs ----
+
+my %TYPEWORD = map { $_ => 1 } qw(bool str int num scalar array hash void dynamic size_t char byte float double int8 int16 uint8 uint16 uint32 uint64);
+my %BUILTIN = map { $_ => 1 } qw(func fn has extends with before after around const enum async await try catch throw match replace replace_all
+    capture captures lower upper trim ltrim rtrim clone dump dumper typeof size version private package default inherit link_lib extern import_lib
+    isa can ref bytes repeat select is_ref reserve nsort deref blessed reftype caller getpid unlink slurp spew index substr exit print say sort map
+    keys each join split push pop shift die warn cast_int char_at new our my use do redo goto last next return while for if unless until else elsif
+    not lt gt le ge eq ne cmp stacktrace readline tie bless values delete exists defined scalar uc lc ucfirst lcfirst length chr ord chomp chop
+    abs hex oct reverse splice unshift sprintf printf grep tied untie weaken undef rindex y s m q qq qw tr named_captures free release);
+
+func sub_word($c, $name) {
+    # the name a sub gets in Strada
+    if ($name eq "main") { return "perl_main"; }
+    return $TYPEWORD{$name} ? $name . "_" : $name;
+}
+
+func sub_name($c, $f) {
+    # how a call of the sub $f is written in the current package
+    if ($f =~ /^(.*)::(\w+)$/) { my $p = $1; my $s = $2; if ($p eq "") { $p = "main"; } return $p . "::" . sub_word($c, $s); }
+    my $w = sub_word($c, $f);
+    if ($BUILTIN{$f} && !$TYPEWORD{$f}) { return $c->{"pkg"} . "::" . $w; }
+    if (!$c->{"subs"}->{$c->{"pkg"} . "::" . $f} && $c->{"imp"}->{$f}) { return imported_name($c, $c->{"imp"}->{$f}, $f); }
+    return $w;
+}
+
+func param_text($c, $plan) {
+    my @o;
+    my $i = 0;
+    my $np = scalar(@{$plan->{"vars"}});
+    foreach my $v (@{$plan->{"vars"}}) {
+        my $nm = $v->{"name"} // "unused" . $i;
+        my $t = $v->{"sig"} . $nm;
+        if ($v->{"sig"} eq "\$") {
+            if ($v->{"sdef"} && $v->{"sop"} eq "=") { $t .= " = " . gen($c, $v->{"sdef"}); }
+            elsif ($i >= $plan->{"min"} && !($i == 0 && $plan->{"method"})) { $t .= " = undef"; }
+        }
+        push(@o, $t);
+        $i++;
+    }
+    return "(" . join(", ", @o) . ")";
+}
+
+# Does a value come out of the last statement? It gets a "return".
+func tail($c, $l, $used) {
+    my $i = scalar(@{$l}) - 1;
+    while ($i >= 0 && ($l->[$i]->{"k"} eq "empty" || $l->[$i]->{"k"} eq "sub")) { $i--; }
+    if ($i < 0) { return; }
+    my $st = $l->[$i];
+    my $k = $st->{"k"};
+    if ($k eq "if") { foreach my $a (@{$st->{"arms"}}) { tail($c, $a->{"body"}->{"kids"}, $used); } return; }
+    if ($k eq "bare") { tail($c, $st->{"body"}->{"kids"}, $used); return; }
+    if ($k ne "expr") { return; }
+    if ($st->{"mod"} && $st->{"mod"}->{"word"} ne "if" && $st->{"mod"}->{"word"} ne "unless") { return; }
+    if (gives_value($st->{"e"}, $used)) { $st->{"ret"} = 1; }
+}
+
+func leaves($n) {
+    # does it leave the sub or a loop?
+    if ($n->{"k"} eq "return" || $n->{"k"} eq "jump") { return 1; }
+    if ($n->{"k"} eq "anons" || $n->{"k"} eq "sub") { return 0; }
+    foreach my $x (@{$n->{"kids"}}) { if (leaves($x)) { return 1; } }
+    return 0;
+}
+
+func gives_value($e, $used) {
+    my $k = $e->{"k"};
+    if ($k eq "return" || $k eq "jump" || $k eq "print" || $k eq "local") { return 0; }
+    if ($k eq "my") { return 0; }
+    if ($k eq "asg") { return $used && target_kind($e->{"l"}) ? 1 : 0; }
+    if ($k eq "post" || ($k eq "un" && ($e->{"op"} eq "++" || $e->{"op"} eq "--"))) { return $used; }
+    if ($k eq "evalb") { return $used; }
+    if ($k eq "bin" && leaves($e)) { return 0; }
+    if ($k eq "bin" && $e->{"op"} eq "=~" && ($e->{"r"}->{"k"} eq "subst" || $e->{"r"}->{"k"} eq "tr")) { return $used; }
+    if ($k eq "call") {
+        my $f = $e->{"name"};
+        if ($f eq "die" || $f eq "exit" || $f eq "warn" || $f eq "undef" || $f eq "croak" || $f eq "confess" || $f eq "exec") { return 0; }
+        if ($f eq "push" || $f eq "unshift" || $f eq "delete" || $f eq "chomp" || $f eq "close" || $f eq "open" || $f eq "sleep" || $f eq "splice") { return $used; }
+    }
+    if ($k eq "list") { return 1; }
+    return 1;
+}
+
+func target_kind($l) {
+    if ($l->{"k"} eq "my") { return $l->{"word"} eq "my" && $l->{"e"}->{"k"} eq "var" ? 1 : 0; }
+    if ($l->{"k"} eq "local") { return 0; }
+    if ($l->{"k"} eq "var" && ($l->{"name"} eq "|" || $l->{"sig"} eq "*")) { return 0; }
+    return 1;
+}
+
+func only_comments($w) { return $w =~ /#|\n=[a-z]/ ? 1 : 0; }
+
+func sub_body($c, $body, $drop, $head) {
+    # $drop statements are parameters now; $head goes in front of the rest
+    my $save = $c->{"errvar"};
+    $c->{"errvar"} = undef;
+    my @l = @{$body->{"kids"}};
+    my $tk = toks($c);
+    my $out = "{" . $head;
+    for (my $i = 0; $i < $drop; $i++) {
+        my $w = ws_text($tk->[$l[$i]->{"a"}]);
+        if (only_comments($w)) { $w =~ s/\n[ \t]*$//; $out .= $w; }
+    }
+    my @rest = $drop ? splice(@l, $drop) : @l;
+    my $t = gen_stmts($c, \@rest);
+    $out .= $t . ws_text($tk->[$body->{"b"}]) . "}";
+    $c->{"errvar"} = $save;
+    return $out;
+}
+
+func gen_sub($c, $n) {
+    my $save = $c->{"pkg"};
+    my $lsave = $c->{"loops"};
+    my $name = $n->{"name"};
+    my $pkg = $n->{"pkg"} // $c->{"pkg"};
+    my $short = $name;
+    if ($name =~ /^(.*)::(\w+)$/) { $pkg = $1; $short = $2; }
+    $c->{"pkg"} = $pkg;
+    my $isave = $c->{"insub"};
+    $c->{"insub"} = $n;
+    my $used = ($short =~ /^[A-Z]+$/ && $short ne "DESTROY") || $c->{"valused"}->{$short} || $c->{"module"} || $c->{"refd"}->{$short} ? 1 : 0;
+    tail($c, $n->{"body"}->{"kids"}, $used);
+    my $plan = $n->{"plan"};
+    my $over = $c->{"globsubs"}->{$pkg . "::" . $short} ? 1 : 0;
+    my $t = "func " . sub_word($c, $short) . ($over ? "_perl" : "");
+    if (calls_itself($n->{"body"}, $short)) { $c->{"deep"} = 1; }
+    if ($n->{"attr"}) { warn_at($c, $n, "the attributes of sub " . $name . " are dropped"); }
+    my $head = "";
+    if (takes_ab($c, $n)) { $t .= "(\$a, \$b) "; $t .= sub_body($c, $n->{"body"}, 0, ""); }
+    elsif ($plan) {
+        $t .= param_text($c, $plan) . " ";
+        foreach my $v (@{$plan->{"vars"}}) {
+            if ($v->{"op"}) { $head .= "\n    \$" . $v->{"name"} . " " . $v->{"op"} . "= " . gen($c, $v->{"def"}) . ";"; }
+            if ($v->{"sdef"} && $v->{"sop"} ne "=") { $head .= "\n    \$" . $v->{"name"} . " " . $v->{"sop"} . " " . gen($c, $v->{"sdef"}) . ";"; }
+        }
+        $t .= sub_body($c, $n->{"body"}, $plan->{"drop"}, $head);
+    }
+    else {
+        if ($short eq "AUTOLOAD") { $head = "\n    my \$AUTOLOAD = __PACKAGE__ . \"::\" . splice(\@_, 1, 1);"; }
+        $t .= " " . sub_body($c, $n->{"body"}, 0, $head);
+    }
+    if ($over) { $t .= "\nfunc " . sub_word($c, $short) . " { return (\$glob_code{\"" . $short . "\"} // \\&" . sub_word($c, $short) . "_perl)->(\@_); }"; }
+    $c->{"pkg"} = $save;
+    $c->{"insub"} = $isave;
+    return { pkg => $pkg, text => $t };
+}
+
+# a comparison function: it reads the global $a and $b, and no arguments
+func takes_ab($c, $n) {
+    if ($n->{"info"}->{"args"} // 0) { return 0; }
+    return ($n->{"info"}->{"ab"} // 0) || $c->{"sortsubs"}->{$n->{"name"}} || $c->{"sortsubs"}->{$n->{"full"} // ""} ? 1 : 0;
+}
+
+func calls_itself($n, $f) {
+    if (($n->{"k"} eq "call" || $n->{"k"} eq "meth" || $n->{"k"} eq "amp") && $n->{"name"} eq $f) { return 1; }
+    foreach my $x (@{$n->{"kids"}}) { if (calls_itself($x, $f)) { return 1; } }
+    return 0;
+}
+
+func anon_text($c, $n, $body, $ab) {
+    tail($c, $body->{"kids"}, 1);
+    my $isave = $c->{"insub"};
+    $c->{"insub"} = $n;
+    my $p = $ab ? " (\$a, \$b)" : "";
+    my $head = "";
+    if ($n->{"sig"}) {
+        my @v = map { { sig => $_->{"sig"}, name => $_->{"name"}, sdef => $_->{"def"}, sop => $_->{"op"} } } @{$n->{"sig"}};
+        $p = " " . param_text($c, { vars => \@v, min => 0 });
+    }
+    my $t = "func" . $p . " " . sub_body($c, $body, 0, $head);
+    $c->{"insub"} = $isave;
+    if ($n->{"states"}) {
+        # state variables: made with the closure, kept by it
+        my $v = "";
+        foreach my $d (@{$n->{"states"}}) { $v .= "my " . $d->{"sig"} . $d->{"name"} . (defined($d->{"init"}) ? " = " . $d->{"init"} : "") . "; "; }
+        $t = "do { " . $v . $t . "; }";
+    }
+    return $t;
+}
+
+func gen_anon($c, $n) {
+    my $ab = ($n->{"info"}->{"ab"} // 0) && !($n->{"info"}->{"args"} // 0) ? 1 : 0;
+    return anon_text($c, $n, $n->{"body"}, $ab);
+}
+
+func gen_return($c, $n) {
+    my $e = $n->{"e"};
+    if (!$e) { return "return"; }
+    if ($e->{"k"} eq "bin" && ($e->{"op"} eq "=~") && $e->{"r"}->{"k"} eq "match" || $e->{"k"} eq "match") {
+        # a match returned to a list gives its groups in Perl
+        my $m = $e->{"k"} eq "match" ? $e : $e->{"r"};
+        if ($m->{"tok"}->{"body"} =~ /(?<!\\)\((?!\?)/ || $m->{"tok"}->{"flags"} =~ /g/) {
+            my $s = $c->{"insub"};
+            my $nm = $s ? $s->{"name"} // "" : "";
+            if ($nm ne "" && !$c->{"module"} && !$c->{"listused"}->{$nm} && !$c->{"refd"}->{$nm}) { return "return " . gen($c, $e); }
+            return "return wantarray() ? do { my \@m = (" . gen($c, $e) . "); \@m; } : " . gen($c, $e);
+        }
+    }
+    return generic($c, $n);
+}
+
+func gen_jump($c, $n) {
+    if ($n->{"word"} eq "goto" && $n->{"e"}) {
+        my $e = $n->{"e"};
+        if ($e->{"k"} eq "amp") { return "return " . sub_name($c, $e->{"name"}) . "(\@_)"; }
+        if ($e->{"k"} eq "ampc") { return "return " . gen($c, $e->{"e"}) . "->(\@_)"; }
+        return "return " . gen($c, $e) . "->(\@_)";
+    }
+    return generic($c, $n);
+}
+
+func gen_amp($c, $n) {
+    my $f = sub_name($c, $n->{"name"});
+    if ($n->{"paren"}) { return $f . "(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")"; }
+    if ($n->{"isref"}) { return "\\&" . $f; }
+    return $f . ($c->{"insub"} ? "(\@_)" : "()");
+}
+
+# ---- eval, do ----
+
+func uses_args($n) {
+    my $k = $n->{"k"};
+    if ($n->{"argsvar"}) { return 1; }
+    if ($k eq "anons" || $k eq "sub") { return 0; }
+    if ($k eq "call" && ($n->{"name"} eq "shift" || $n->{"name"} eq "pop") && !$n->{"args"}) { return 1; }
+    foreach my $x (@{$n->{"kids"}}) { if (uses_args($x)) { return 1; } }
+    return 0;
+}
+
+func has_kind($n, $kind, $word) {
+    if ($n->{"k"} eq $kind && ($word eq "" || ($n->{"word"} // "") eq $word)) { return 1; }
+    if ($n->{"k"} eq "anons" || $n->{"k"} eq "sub") { return 0; }
+    if ($kind eq "return" && $n->{"k"} eq "evalb") { return 0; }
+    if ($kind eq "jump" && ($n->{"k"} eq "while" || $n->{"k"} eq "foreach" || $n->{"k"} eq "cfor")) { return 0; }
+    foreach my $x (@{$n->{"kids"}}) { if (has_kind($x, $kind, $word)) { return 1; } }
+    return 0;
+}
+
+func count_err($n) {
+    my $t = $n->{"k"} eq "var" && $n->{"name"} eq "@" && $n->{"sig"} eq "\$" ? 1 : 0;
+    if ($n->{"k"} eq "sub") { return 0; }
+    foreach my $x (@{$n->{"kids"}}) { $t += count_err($x); }
+    return $t;
+}
+
+func gen_eval($c, $n) {
+    # eval { } whose value is used: the block becomes a function
+    my $b = $n->{"body"};
+    if (has_kind($b, "jump", "")) { warn_at($c, $n, "next / last out of an eval block whose value is used is not supported"); }
+    my $a = uses_args($b) ? ", \@_" : "";
+    return p5($c, "eval") . "(" . anon_text($c, $n, $b, 0) . $a . ")";
+}
+
+func gen_evals($c, $n) {
+    my $e = $n->{"e"};
+    if ($e && $e->{"k"} eq "str") {
+        my $s = $e->{"tok"}->{"body"};
+        if ($s =~ /^\s*(?:use|require)\s+([A-Z][\w:]*)[^;]*;?\s*(?:1;?)?\s*$/) {
+            my $m = $1;
+            if (P2S::Convert::have_module($c, $m)) { $c->{"adduse"}->{$m} = 1; return "1"; }
+            warn_at($c, $n, "eval \"use " . $m . "\": the module is not there, so this is false");
+            return "0";
+        }
+    }
+    return unsupported($c, $n, "eval of a string");
+}
+
+func simple_tail($l) {
+    # can a do block give its value as it is?
+    my $n = scalar(@{$l});
+    if ($n == 0) { return 1; }
+    return $l->[$n - 1]->{"k"} eq "expr" && !$l->[$n - 1]->{"mod"} ? 1 : 0;
+}
+
+func gen_do($c, $n) {
+    my $b = $n->{"body"};
+    my $l = $b->{"kids"};
+    if ($n->{"want"} eq "v" || simple_tail($l)) {
+        # do { local $/; <$fh> }
+        if (scalar(@{$l}) == 2 && $l->[0]->{"k"} eq "expr" && $l->[1]->{"k"} eq "expr" && $l->[1]->{"e"}->{"k"} eq "rl" && $l->[1]->{"e"}->{"in"} ne "") {
+            my $e = $l->[0]->{"e"};
+            if ($e->{"k"} eq "asg" && $e->{"r"}->{"k"} eq "call" && $e->{"r"}->{"name"} eq "undef") { $e = $e->{"l"}; }
+            if ($e->{"k"} eq "local" && $e->{"e"}->{"k"} eq "var" && $e->{"e"}->{"name"} eq "/") { return p5($c, "slurp") . "(" . fh_text($c, $l->[1]->{"e"}) . ")"; }
+        }
+        return "do " . gen_block($c, $b, 0);
+    }
+    if (has_kind($b, "return", "") || has_kind($b, "jump", "")) { warn_at($c, $n, "return / next / last inside a do block whose value is used"); }
+    return anon_call($c, $n, $b);
+}
+
+func anon_call($c, $n, $b) {
+    my $a = uses_args($b) ? "\@_" : "";
+    return p5($c, "call") . "(" . anon_text($c, $n, $b, 0) . ($a ne "" ? ", " . $a : "") . ")";
+}
+
+# ---- calls ----
+
+# builtins that only change their name (the arguments stay)
+my %NAME = (
+    time => "core::time", sqrt => "math::sqrt", sin => "math::sin", cos => "math::cos", exp => "math::exp", log => "math::log",
+    atan2 => "math::atan2", fork => "core::fork", getppid => "core::getppid", quotemeta => "core::quotemeta", pack => "core::pack",
+    vec => "core::vec", closedir => "core::closedir", rewinddir => "core::rewinddir", readlink => "core::readlink", umask => "core::umask",
+    alarm => "core::alarm", tell => "core::tell", fileno => "core::fileno", srand => "core::srand", getpgrp => "core::getpgrp"
+);
+my %HELPER = map { $_ => 1 } qw(localtime gmtime unlink mkdir rmdir rename chdir chmod chown utime symlink link kill system exec wait waitpid
+    stat lstat seek truncate flock times getpwnam getpwuid getgrnam getgrgid glob sleep eof read sysread syswrite sysopen sysseek getc opendir readdir fc
+    crypt gethostbyname);
+my %TOPIC = map { $_ => 1 } qw(sqrt sin cos exp log quotemeta readlink unlink rmdir lstat stat int hex oct abs length lc uc lcfirst ucfirst chr ord chomp chop defined ref fc glob);
+my %BARE = map { $_ => 1 } qw(delete exists defined keys values each scalar shift pop ref lc uc lcfirst ucfirst length chr ord chomp chop abs int hex oct
+    push unshift splice join sprintf split reverse);
+
+func call_text($c, $n, $name) {
+    # the call with another name and its own arguments
+    if ($n->{"paren"}) { return gen_range($c, $n->{"a"}, $n->{"b"}, $n->{"kids"}, $name); }
+    return $name . "(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")";
+}
+
+func topic_call($c, $n, $name) {
+    if (!$n->{"args"}) { return $name . "(\$_)"; }
+    return call_text($c, $n, $name);
+}
+
+func scalar_arg($c, $a) {
+    my $x = P2S::Analyze::arg_count($a);
+    if ($a->{"k"} eq "bin" && $a->{"op"} eq "=~") { return gen($c, $a); }
+    if ($x == 1) { return gen($c, $a); }
+    if ($a->{"k"} eq "tern" || $a->{"k"} eq "bin") { return "scalar(" . gen($c, $a) . ")"; }
+    return "scalar(" . gen($c, $a) . ")";
+}
+
+# arguments under a prototype
+func proto_args($c, $n, $proto) {
+    my @a = @{P2S::Analyze::args_of($n)};
+    if ($n->{"args"} && $n->{"args"}->{"k"} eq "paren") { return gen($c, $n->{"args"}); }
+    my @o;
+    my $p = $proto;
+    $p =~ s/[\s;]//g;
+    my $rest = 0;
+    foreach my $x (@a) {
+        if (!$rest && $p =~ s/^\\(\[[^\]]*\]|.)//) { push(@o, $x->{"k"} eq "my" ? "\\" . gen($c, $x) : "\\" . gen($c, $x)); next; }
+        if (!$rest && $p =~ s/^([\$_+&*])//) { push(@o, $1 eq "&" || $1 eq "*" ? gen($c, $x) : scalar_arg($c, $x)); next; }
+        $rest = 1;
+        push(@o, gen($c, $x));
+    }
+    return join(", ", @o);
+}
+
+func gen_call($c, $n) {
+    my $f = $n->{"name"};
+    my $user = $c->{"subs"}->{$c->{"pkg"} . "::" . $f};
+    if (!$user && $f =~ /^(?:main)?::(\w+)$/) { $user = $c->{"subs"}->{"main::" . $1}; }
+    if (!$user && $f =~ /::/) { $user = $c->{"subs"}->{$f}; }
+    if ($user && !P2S::Parser::is_builtin($f)) { return gen_user($c, $n, $user, sub_name($c, $f)); }
+    if ($f =~ /^CORE::(?:GLOBAL::)?(\w+)$/) { $f = $1; $n->{"name"} = $f; }
+    if ($c->{"imp"}->{$f}) { return imported($c, $n, $f, $n); }
+    if (defined($c->{"consts"}->{$c->{"pkg"} . "::" . $f}) || defined($c->{"consts"}->{$f})) { my $q = $c->{"consts"}->{$c->{"pkg"} . "::" . $f} // $c->{"consts"}->{$f}; return $q eq "c" ? $f : $f . "()"; }
+    if ($f =~ /^(.*)::(\w+)$/) {
+        my $m = $1;
+        my $s = $2;
+        if ($f eq "next::method" && $c->{"insub"} && $n->{"args"}) {
+            warn_at($c, $n, "next::method is written as SUPER::, which follows the parents of this class only");
+            return "SUPER::" . sub_word($c, $c->{"insub"}->{"name"} // "") . "(" . gen($c, $n->{"args"}) . ")";
+        }
+        if ($m eq "bigint" || $m eq "bignum") { return unsupported($c, $n, $f); }
+        if ($m eq "warnings") { if ($s eq "enabled") { return "0"; } return p5($c, "warn") . "(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")"; }
+        if ($c->{"globsubs"}->{$f}) { return call_text($c, $n, sub_name($c, $f)); }
+        if (P2S::Convert::knows_names($m)) { $c->{"qual"} = 1; return imported2($c, $n, $m, $s); }
+        P2S::Convert::need_module($c, $m);
+        return call_text($c, $n, sub_name($c, $f));
+    }
+    if ($f eq "write" && !$c->{"subs"}->{$c->{"pkg"} . "::write"}) { return unsupported($c, $n, "write (a format)"); }
+    if ($c->{"p"}->{"lex"}->{$f}) { return "\$" . $f . "_sub->(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")"; }
+    if ($n->{"block"}) { return $f . "(" . anon_text($c, $n->{"block"}, $n->{"block"}, 0) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
+    if (!P2S::Parser::is_builtin($f) && $f !~ /^__/) {
+        if ($c->{"p"}->{"known"}->{$f}) { return call_text($c, $n, sub_name($c, $f)); }
+        if ($c->{"subs"}->{$c->{"pkg"} . "::AUTOLOAD"}) { return $c->{"pkg"} . "::AUTOLOAD(" . "\"\", \"" . $f . "\"" . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
+        warn_at($c, $n, "the function " . $f . "() is not defined in this file: this throws when it is reached");
+        return p5($c, "undefined") . "(\"" . $c->{"pkg"} . "::" . $f . "\"" . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")";
+    }
+    return gen_builtin($c, $n, $f);
+}
+
+func gen_user($c, $n, $user, $name) {
+    my $proto = $user->{"proto"} // "";
+    if (!$n->{"args"} && !$n->{"block"} && takes_ab($c, $user)) { return $name . "(\$a, \$b)"; }
+    if ($n->{"block"}) {
+        my $ab = $n->{"block"}->{"info"} ? 0 : 0;
+        return $name . "(" . anon_text($c, $n->{"block"}, $n->{"block"}, uses_ab($n->{"block"})) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")";
+    }
+    if ($proto =~ /\\|^[;]?\$/ && $n->{"args"}) { return $name . "(" . proto_args($c, $n, $proto) . ")"; }
+    return call_text($c, $n, $name);
+}
+
+func uses_ab($n) {
+    if ($n->{"k"} eq "var" && ($n->{"name"} eq "a" || $n->{"name"} eq "b") && !$n->{"decl"} && $n->{"sig"} eq "\$") { return 1; }
+    if ($n->{"k"} eq "sort") { return 0; }
+    foreach my $x (@{$n->{"kids"}}) { if (uses_ab($x)) { return 1; } }
+    return 0;
+}
+
+func arg1($c, $n) { my $a = P2S::Analyze::args_of($n); return scalar(@{$a}) ? $a->[0] : undef; }
+
+func ends_newline($a) {
+    # does this text certainly end with a line end?
+    if ($a->{"k"} eq "str") { return $a->{"tok"}->{"interp"} && $a->{"tok"}->{"body"} =~ /\\n$/ || $a->{"tok"}->{"body"} =~ /\n$/ ? 1 : 0; }
+    if ($a->{"k"} eq "hd") { return 1; }
+    if ($a->{"k"} eq "bin" && $a->{"op"} eq ".") { return ends_newline($a->{"r"}); }
+    if ($a->{"k"} eq "paren" && $a->{"e"}) { return ends_newline($a->{"e"}); }
+    return 0;
+}
+
+func gen_die($c, $n, $f) {
+    my @a = @{P2S::Analyze::args_of($n)};
+    if (!scalar(@a)) { return p5($c, $f) . "()"; }
+    my $last = $a[scalar(@a) - 1];
+    my $k = $a[0]->{"k"};
+    my $hooked = $c->{"hooks"};
+    if (scalar(@a) == 1 && ($k eq "anonh" || $k eq "anona" || $k eq "meth" || $k eq "indirect")) { return $f . "(" . gen($c, $a[0]) . ")"; }
+    if (scalar(@a) == 1 && $k eq "var" && $a[0]->{"name"} eq "@" && $c->{"errvar"}) { return $f . "(" . gen($c, $a[0]) . ")"; }
+    if (ends_newline($last) && !$hooked) { return call_text($c, $n, $f); }
+    return call_text($c, $n, p5($c, $f));
+}
+
+func fh_arg($c, $a) {
+    if ($a->{"k"} eq "bw") { return $a->{"name"} =~ /^STD/ ? $a->{"name"} : fh_name($c, $a->{"name"}); }
+    return gen($c, $a);
+}
+
+func str_value($n) {
+    # the text of a literal without variables, or undef
+    if ($n->{"k"} ne "str" || scalar(@{$n->{"kids"}})) { return undef; }
+    return $n->{"tok"}->{"body"};
+}
+
+func gen_open($c, $n) {
+    my @a = @{P2S::Analyze::args_of($n)};
+    if (scalar(@a) < 2) { return unsupported($c, $n, "open with one argument"); }
+    my $h = $a[0]->{"k"} eq "bw" && $a[0]->{"name"} =~ /^STD/ ? $a[0]->{"name"} : $a[0]->{"k"} eq "local" ? "\$" . $a[0]->{"e"}->{"name"} : fh_arg($c, $a[0]);
+    if ($h =~ /^STD/) { return unsupported($c, $n, "opening " . $h . " again"); }
+    my $mode = str_value($a[1]);
+    if (scalar(@a) == 2) {
+        if ($a[1]->{"k"} ne "str") { return "defined(" . $h . " = " . p5($c, "open2") . "(" . gen($c, $a[1]) . "))"; }
+        my $parts = $a[1]->{"parts"} // [];
+        my $head = scalar(@{$parts}) ? $parts->[0]->{"t"} // "" : "";
+        my $m = "<";
+        if ($head =~ /^\s*(\+?[<>]{1,2}|\|)\s*/) {
+            $m = $1;
+            $head = substr($head, length($&));
+            if ($m eq "|" || $parts->[scalar(@{$parts}) - 1]->{"t"} && $head =~ /^&/) { return "defined(" . $h . " = " . p5($c, "open2") . "(" . gen($c, $a[1]) . "))"; }
+            $parts->[0]->{"t"} = $head;
+        }
+        my $lt = $parts->[scalar(@{$parts}) - 1]->{"t"} // "";
+        if ($lt =~ /\|\s*$/) { return "defined(" . $h . " = " . p5($c, "open2") . "(" . gen($c, $a[1]) . "))"; }
+        my $path = $a[1]->{"tok"}->{"interp"} ? $a[1]->{"tok"}->{"open"} eq "\"" ? "\"" . string_text($c, $parts, 0) . "\"" : "\"" . string_text($c, $parts, 0) . "\"" : "\"" . $head . "\"";
+        if (scalar(@{$parts}) == 2 && ($parts->[0]->{"t"} // "x") eq "" && $path =~ /^"\$\{(\w+)\}"$/) { $path = "\$" . $1; }
+        return "open(" . $h . ", \"" . $m . "\", " . $path . ")";
+    }
+    my $path = $a[2];
+    if (!defined($mode)) { return "defined(" . $h . " = " . p5($c, "open3") . "(" . gen($c, $a[1]) . ", " . rest_text($c, $n->{"args"}, 2) . "))"; }
+    if ($mode =~ /^\s*(-\||\|-)/) { return "defined(" . $h . " = " . p5($c, "popen") . "(\"" . $1 . "\", " . rest_text($c, $n->{"args"}, 2) . "))"; }
+    $mode =~ /^\s*(\+?[<>]{1,2})(.*)$/;
+    my $m = $1 // "<";
+    my $layer = $2 // "";
+    if ($layer =~ /&/) { return "defined(" . $h . " = " . p5($c, "open3") . "(\"" . $mode . "\", " . rest_text($c, $n->{"args"}, 2) . "))"; }
+    if ($layer =~ /encoding\((?!utf-?8)/i) { warn_at($c, $n, "the encoding in the open mode is dropped (Strada reads and writes UTF-8)"); }
+    if ($path->{"k"} eq "call" && $path->{"name"} eq "undef") { return "defined(" . $h . " = core::tmpfile())"; }
+    return "open(" . $h . ", \"" . $m . "\", " . gen($c, $path) . ")";
+}
+
+func is_ref_expr($a) { return $a->{"k"} eq "un" && $a->{"op"} eq "\\" ? 1 : 0; }
+
+func gen_builtin($c, $n, $f) {
+    my @a = @{P2S::Analyze::args_of($n)};
+    my $na = scalar(@a);
+    my $x = $na ? $a[0] : undef;
+    if ($f eq "die" || $f eq "warn") { return gen_die($c, $n, $f); }
+    if ($f eq "open") { return gen_open($c, $n); }
+    if ($f eq "binmode" || $f eq "study" || $f eq "lock") { return "1"; }
+    if ($f eq "exit") { return "exit(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "0") . ")"; }
+    if ($f eq "close") {
+        if (!$x) { return "1"; }
+        return ($c->{"childvar"} ? p5($c, "close") : "close") . "(" . fh_arg($c, $x) . ")";
+    }
+    if ($f eq "shift" || $f eq "pop") {
+        if (!$n->{"args"}) { return $n->{"insub"} || $c->{"insub"} ? ($n->{"paren"} ? $f . "(\@_)" : $f) : $f . "(\@ARGV)"; }
+        return $n->{"paren"} ? generic($c, $n) : $f . "(" . gen($c, $n->{"args"}) . ")";
+    }
+    if ($f eq "chomp" && $x && $n->{"want"} eq "v") {
+        # chomp(my $x = <STDIN>): Strada's <...> has no line end
+        my $in = $x->{"k"} eq "paren" ? $x->{"e"} : $x;
+        if ($in && $in->{"k"} eq "asg" && $in->{"r"}->{"k"} eq "rl" && $in->{"r"}->{"in"} ne "" && $in->{"r"}->{"in"} =~ /^\$?\w+$/ && !$c->{"rs"}) { $in->{"r"}->{"plain"} = 1; return gen($c, $in); }
+    }
+    if (($f eq "chop" || $f eq "chomp") && $x && $n->{"want"} ne "v") {
+        my $in = $x->{"k"} eq "paren" ? $x->{"e"} : $x;
+        if ($in && ($in->{"k"} eq "var" || $in->{"k"} eq "key" || $in->{"k"} eq "idx") && ($in->{"sig"} // "\$") eq "\$") { return p5($c, $f) . "(\\" . gen($c, $in) . ")"; }
+    }
+    if ($f eq "chop" && $x && $n->{"want"} eq "v") {
+        my $in = $x->{"k"} eq "paren" ? $x->{"e"} : $x;
+        if ($in && ($in->{"k"} eq "var" || $in->{"k"} eq "cast") && $in->{"sig"} eq "@") { return "foreach (" . gen($c, $in) . ") { chop(\$_); }"; }
+    }
+    if ($f eq "vec") { return call_text($c, $n, "core::vec_get"); }
+    if ($f eq "undef") {
+        if (!$x) { return "undef"; }
+        my $k = $x->{"k"};
+        if (($k eq "var" || $k eq "cast" || $k eq "pderef") && ($x->{"sig"} eq "@" || $x->{"sig"} eq "%")) { return gen($c, $x) . " = ()"; }
+        return gen($c, $x) . " = undef";
+    }
+    if ($f eq "defined") {
+        if (!$x) { return "defined(\$_)"; }
+        if ($x->{"k"} eq "amp") {
+            my $q = $x->{"name"} =~ /::/ ? $x->{"name"} : $c->{"pkg"} . "::" . $x->{"name"};
+            return $c->{"subs"}->{$q} || $c->{"globsubs"}->{$q} || $c->{"imp"}->{$x->{"name"}} ? "1" : "0";
+        }
+        if (($x->{"k"} eq "var" || $x->{"k"} eq "cast") && ($x->{"sig"} eq "@" || $x->{"sig"} eq "%")) { return "(scalar(" . gen($c, $x) . ") > 0)"; }
+        if ($x->{"k"} eq "key" && $x->{"base"}->{"k"} eq "var" && $x->{"base"}->{"name"} eq "ENV" && !$x->{"arrow"}) { return "defined(" . gen($c, $x) . ")"; }
+        if ($x->{"k"} eq "asg" && $x->{"r"}->{"k"} eq "rl") { return "defined(" . gen($c, $x) . ")"; }
+        return $n->{"paren"} ? generic($c, $n) : "defined(" . gen($c, $x) . ")";
+    }
+    if (($f eq "exists" || $f eq "delete") && $x) {
+        if ($x->{"k"} eq "local") { return unsupported($c, $n, "delete local"); }
+        if ($x->{"k"} eq "amp") { my $q = $x->{"name"} =~ /::/ ? $x->{"name"} : $c->{"pkg"} . "::" . $x->{"name"}; return $c->{"subs"}->{$q} ? "1" : "0"; }
+        if ($x->{"k"} eq "key" && !$x->{"arrow"} && $x->{"base"}->{"k"} eq "var") {
+            if ($x->{"base"}->{"name"} eq "ENV") { return $f eq "exists" ? "defined(core::getenv(" . key_value($c, $x->{"sub"}) . "))" : "core::unsetenv(" . key_value($c, $x->{"sub"}) . ")"; }
+            if ($x->{"base"}->{"name"} eq "SIG" && $f eq "delete") { return "core::signal(" . key_value($c, $x->{"sub"}) . ", \"DEFAULT\")"; }
+        }
+        return $n->{"paren"} ? generic($c, $n) : $f . "(" . gen($c, $n->{"args"}) . ")";
+    }
+    if ($f eq "bless") {
+        if ($na == 1) { return "bless(" . gen($c, $x) . ", __PACKAGE__)"; }
+        return $n->{"paren"} ? generic($c, $n) : "bless(" . gen($c, $n->{"args"}) . ")";
+    }
+    if ($f eq "caller") {
+        if (!$c->{"insub"}) { return "undef"; }
+        my $lv = $x ? gen($c, $x) : "0";
+        return p5($c, $x ? "caller" : "caller0") . "(" . ($x ? $lv : "") . ")";
+    }
+    if ($f eq "rand") { return $x ? "(math::rand() * " . (P2S::Analyze::arg_count($x) == 1 && $x->{"k"} ne "bin" ? gen($c, $x) : "scalar(" . gen($c, $x) . ")") . ")" : "math::rand()"; }
+    if ($f eq "wantarray") { return "wantarray()"; }
+    if ($f eq "unpack") {
+        my $t = $na == 1 ? "core::unpack(" . gen($c, $x) . ", \$_)" : call_text($c, $n, "core::unpack");
+        return $n->{"want"} eq "s" ? "(" . $t . ")[0]" : $t;
+    }
+    if ($f eq "split") {
+        if ($x && $x->{"k"} eq "match") { $x->{"splitarg"} = 1; }
+        if ($na == 0) { return "split(\" \", \$_)"; }
+        return with_pre($c, func () {
+            my $p = $x->{"k"} eq "match" ? gen_match($c, $x) : gen($c, $x);
+            if ($na == 1) { return "split(" . $p . ", \$_)"; }
+            my $t = "split(" . $p . ", " . rest_text($c, $n->{"args"}, 1) . ")";
+            return $t;
+        });
+    }
+    if ($f eq "select") {
+        if ($na == 4) { return p5($c, "sleep") . "(" . gen($c, $a[3]) . ")"; }
+        if ($n->{"kids"} && $x && $x->{"k"} eq "lslice") { $c->{"flushsel"} = 1; my $h = find_select($x); return "core::autoflush(" . ($h ? fh_arg($c, $h) : "STDOUT") . ", 1)"; }
+        return $x ? "select(" . fh_arg($c, $x) . ")" : "select()";
+    }
+    if ($f eq "require") {
+        if ($n->{"module"}) { P2S::Convert::need_module($c, $n->{"module"}); return "1"; }
+        if ($x && $x->{"k"} eq "num") { return "1"; }
+        return unsupported($c, $n, "require of a file name");
+    }
+    if ($f eq "local") { return generic($c, $n); }
+    if ($f eq "write") { return unsupported($c, $n, "write (a format)"); }
+    if ($f eq "pos") { return unsupported($c, $n, "pos()"); }
+    if ($f eq "readline") { $c->{"rs"} = 1; return p5($c, $n->{"want"} eq "l" ? "lines" : "line") . "(" . fh_arg($c, $x) . ")"; }
+    if ($f eq "sysopen" || $f eq "opendir") {
+        my $h = fh_arg($c, $x);
+        return "defined(" . $h . " = " . ($f eq "opendir" ? "core::opendir" : p5($c, "sysopen")) . "(" . rest_text($c, $n->{"args"}, 1) . "))";
+    }
+    if ($f eq "readdir") { return $n->{"want"} eq "l" ? p5($c, "readdir_all") . "(" . fh_arg($c, $x) . ")" : "core::readdir_next(" . fh_arg($c, $x) . ")"; }
+    if ($f eq "read" || $f eq "sysread") {
+        return p5($c, $f) . "(" . fh_arg($c, $x) . ", " . ($a[1]->{"k"} eq "asg" ? "\\(" . gen($c, $a[1]) . ")" : "\\" . gen($c, $a[1])) . ", " . rest_text($c, $n->{"args"}, 2) . ")";
+    }
+    if ($f eq "eof") {
+        if (!$x) { return p5($c, "argv_eof") . "()"; }
+        return "core::eof(" . fh_arg($c, $x) . ")";
+    }
+    if ($f eq "sprintf" || $f eq "join") { if ($f eq "join") { mark_text($n->{"args"}); } return $n->{"paren"} ? generic($c, $n) : $f . "(" . gen($c, $n->{"args"}) . ")"; }
+    if ($f eq "lc" || $f eq "uc" || $f eq "length") { mark_text($n->{"args"}); }
+    if ($f eq "__SUB__" || $f eq "dump" || $f eq "formline" || $f eq "syscall") { return unsupported($c, $n, $f); }
+    if ($f =~ /^__/) { return $f; }
+    if ($f eq "each" || $f eq "keys" || $f eq "values") {
+        if ($x && $x->{"k"} ne "var" && $x->{"k"} ne "cast" && $x->{"k"} ne "pderef") { return $f . "(%{" . gen($c, $x) . "})"; }
+        if ($x && $x->{"sig"} eq "\$") { return $f . "(%{" . gen($c, $x) . "})"; }
+        if ($x && $x->{"sig"} eq "@") {
+            if ($f eq "values") { return gen($c, $x); }
+            if ($f eq "keys") { return "(0 .. scalar(" . gen($c, $x) . ") - 1)"; }
+            return unsupported($c, $n, "each on an array");
+        }
+    }
+    if (($f eq "push" || $f eq "unshift" || $f eq "splice") && $x && $x->{"k"} ne "my") {
+        my $isarr = ($x->{"k"} eq "var" || $x->{"k"} eq "cast" || $x->{"k"} eq "pderef") && $x->{"sig"} eq "@";
+        if (!$isarr) { return $f . "(\@{" . gen($c, $x) . "}, " . rest_text($c, $n->{"args"}, 1) . ")"; }
+    }
+    if (($f eq "tie" || $f eq "untie" || $f eq "tied") && $x && $x->{"k"} eq "var" && $x->{"sig"} eq "*") { return unsupported($c, $n, $f . " on a file handle"); }
+    if ($f eq "tie" && $x) { return $n->{"paren"} ? generic($c, $n) : "tie(" . gen($c, $n->{"args"}) . ")"; }
+    if ($f eq "printf") { return generic($c, $n); }
+    if ($f eq "sleep" && $x && $x->{"k"} eq "num") { return "core::sleep(" . gen($c, $x) . ")"; }
+    if ($f eq "localtime" || $f eq "gmtime") { my $t = call_text($c, $n, p5($c, $f)); return $n->{"want"} eq "l" || $n->{"want"} eq "r" ? $t : "scalar(" . $t . ")"; }
+    if ($f eq "return") { return generic($c, $n); }
+    if ($NAME{$f}) { return $TOPIC{$f} ? topic_call($c, $n, $NAME{$f}) : call_text($c, $n, $NAME{$f}); }
+    if ($HELPER{$f}) {
+        if ($x && $x->{"k"} eq "bw" && !defined($c->{"consts"}->{$x->{"name"}})) { return p5($c, $f) . "(" . fh_arg($c, $x) . ($na > 1 ? ", " . rest_text($c, $n->{"args"}, 1) : "") . ")"; }
+        return $TOPIC{$f} ? topic_call($c, $n, p5($c, $f)) : call_text($c, $n, p5($c, $f));
+    }
+    if (index(" socket connect bind listen accept shutdown send recv setsockopt getsockopt fcntl ioctl pipe seekdir telldir chroot gethostbyname ", " " . $f . " ") >= 0) { return unsupported($c, $n, "the function " . $f); }
+    if (!$n->{"args"}) {
+        if ($TOPIC{$f}) { return $f . "(\$_)"; }
+        return $n->{"paren"} ? generic($c, $n) : $f . "()";
+    }
+    if ($n->{"paren"}) { return generic($c, $n); }
+    if ($f eq "scalar" || $f eq "ref" || $f eq "lc" || $f eq "uc") { return $f . "(" . gen($c, $n->{"args"}) . ")"; }
+    if ($BARE{$f} && $n->{"args"}->{"k"} ne "paren") { return generic($c, $n); }
+    return $f . "(" . gen($c, $n->{"args"}) . ")";
+}
+
+func find_select($n) {
+    # select((select($fh), $| = 1)[0])
+    if ($n->{"k"} eq "call" && $n->{"name"} eq "select" && $n->{"args"}) { return $n->{"args"}; }
+    foreach my $x (@{$n->{"kids"}}) { my $r = find_select($x); if ($r) { return $r; } }
+    return undef;
+}
+
+# ---- functions of modules ----
+
+my %POSIXFN = (floor => "math::floor", ceil => "math::ceil", fmod => "math::fmod", pow => "math::pow", tan => "math::tan", asin => "math::asin",
+    acos => "math::acos", atan => "math::atan", sinh => "math::sinh", cosh => "math::cosh", tanh => "math::tanh", log10 => "math::log10",
+    round => "math::round", trunc => "math::trunc", isatty => "core::isatty", getpid => "core::getpid", setsid => "core::setsid", _exit => "core::_exit",
+    abs => "abs", exit => "exit", toupper => "uc", tolower => "lc", strerror => "core::strerror", dup2 => "core::dup2", close => "core::close_fd", getcwd => "core::getcwd",
+    getuid => "core::getuid", geteuid => "core::geteuid", getgid => "core::getgid", getppid => "core::getppid", ttyname => "core::ttyname", ctime => "P5::ctime",
+    strftime => "P5::strftime", mktime => "P5::mktime", strtol => "P5::strtol", strtod => "P5::strtod", fmax => "math::fmax", fmin => "math::fmin", cbrt => "math::cbrt",
+    LONG_MAX => "P5::INT_MAX64", LONG_MIN => "P5::INT_MIN64", DBL_MAX => "P5::DBL_MAX", DBL_MIN => "P5::DBL_MIN", DBL_EPSILON => "P5::DBL_EPSILON", FLT_MAX => "P5::FLT_MAX",
+    INT_MAX => "P5::INT_MAX", INT_MIN => "P5::INT_MIN", UINT_MAX => "P5::UINT_MAX", WNOHANG => "core::WNOHANG", EXIT_SUCCESS => "P5::EXIT_SUCCESS", EXIT_FAILURE => "P5::EXIT_FAILURE",
+    isspace => "P5::isspace", isdigit => "P5::isdigit", isalpha => "P5::isalpha", ispunct => "P5::ispunct", nan => "P5::nan", lround => "math::round");
+my %SCALARFN = (blessed => "blessed", reftype => "reftype", weaken => "core::weaken", isweak => "core::isweak", looks_like_number => "P5::looks_like_number",
+    refaddr => "P5::refaddr", readonly => "P5::readonly", dualvar => "P5::dualvar", openhandle => "P5::openhandle", unweaken => "P5::unweaken");
+my %HIRES = (time => "core::hires_time", sleep => "P5::sleep", usleep => "core::usleep", gettimeofday => "P5::gettimeofday", tv_interval => "P5::tv_interval", alarm => "core::alarm", nanosleep => "core::nanosleep");
+my %TESTPROTO = (ok => "\$;\$", is => "\$\$;\$", isnt => "\$\$;\$", like => "\$\$;\$", unlike => "\$\$;\$", cmp_ok => "\$\$\$;\$", pass => ";\$", fail => ";\$", nok => "\$;\$");
+
+func imported_name($c, $m, $f) {
+    my $t = undef;
+    if ($m eq "POSIX") { $t = $POSIXFN{$f} // "POSIX::" . $f; }
+    elsif ($m eq "builtin") { $t = $f eq "ceil" || $f eq "floor" ? "POSIX::" . $f : $f eq "true" ? "P5::yes" : $f eq "false" ? "P5::no" : $f eq "trim" ? "P5::trim" : $SCALARFN{$f} // "Scalar::Util::" . $f; }
+    elsif ($m eq "Scalar::Util") { $t = $SCALARFN{$f} // "Scalar::Util::" . $f; }
+    elsif ($m eq "Time::HiRes") { $t = $HIRES{$f} // "P5::" . $f; }
+    elsif ($m eq "List::Util") { $t = "P5::" . $f; }
+    elsif ($m eq "Test::More" || $m eq "Test::Simple") { $t = $f eq "BAIL_OUT" ? "Test::bail_out" : ($f eq "use_ok" || $f eq "require_ok" || $f eq "new_ok" || $f eq "explain" || $f eq "eq_or_diff" || $f eq "eq_array" || $f eq "eq_hash") ? "P5::test_" . $f : "Test::" . $f; }
+    elsif ($m =~ /^JSON|^Cpanel/ && ($f eq "true" || $f eq "false")) { p5($c, "JSON"); return "P5::JSON::" . $f; }
+    elsif ($m eq "JSON" || $m eq "JSON::PP" || $m eq "JSON::XS" || $m eq "Cpanel::JSON::XS" || $m eq "JSON::MaybeXS") { $t = $f eq "decode_json" || $f eq "from_json" ? "P5::decode_json" : "P5::encode_json"; }
+    else { return $m . "::" . sub_word($c, $f); }
+    if ($t =~ /^P5::(.*)/) { p5($c, $1); }
+    if ($t =~ /^POSIX::/) { $c->{"adduse"}->{"POSIX"} = 1; }
+    return $t;
+}
+
+func imported($c, $n, $f, $call) { return imported2($c, $n, $c->{"imp"}->{$f}, $f); }
+
+func imported2($c, $n, $m, $f) {
+    my $t = imported_name($c, $m, $f);
+    if ($n->{"k"} eq "bw") { return $t . "()"; }
+    if ($n->{"block"}) {
+        my $b = $n->{"block"};
+        my $ab = $f =~ /^(?:reduce|reductions|pairmap|pairgrep|pairfirst)$/ ? 1 : 0;
+        return $t . "(" . anon_text($c, $b, $b, $ab) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")";
+    }
+    if ($m eq "Test::More" || $m eq "Test::Simple") { return gen_test($c, $n, $f, $t); }
+    if (($f eq "blessed" || $f eq "reftype" || $f eq "toupper" || $f eq "tolower" || $m eq "Scalar::Util") && !$n->{"args"}) { return $t . "(\$_)"; }
+    if ($m eq "POSIX" && ($f eq "floor" || $f eq "ceil") && !$n->{"args"}) { return $t . "(\$_)"; }
+    if ($m eq "List::Util" && ($f eq "first" || $f eq "any" || $f eq "all" || $f eq "none" || $f eq "notall" || $f eq "reduce") && $n->{"args"}) { return call_text($c, $n, $t); }
+    if ($m eq "Carp") { return call_text($c, $n, $t); }
+    return call_text($c, $n, $t);
+}
+
+func gen_test($c, $n, $f, $t) {
+    my @a = @{P2S::Analyze::args_of($n)};
+    if ($f eq "plan") {
+        my $w = scalar(@a) ? ($a[0]->{"name"} // str_value($a[0]) // "") : "";
+        if ($w eq "tests") { return "Test::plan(" . gen($c, $a[1]) . ")"; }
+        if ($w eq "skip_all") { return "Test::skip_all(" . (scalar(@a) > 1 ? gen($c, $a[1]) : "\"\"") . ")"; }
+        return "1";
+    }
+    if ($f eq "is" || $f eq "isnt" || $f eq "is_deeply") { foreach my $x (@a) { mark_text($x); } }
+    if ($f eq "done_testing") { return "Test::done_testing()"; }
+    if ($f eq "diag" || $f eq "note") { return $t . "(join(\"\", " . ($n->{"args"} ? gen($c, $n->{"args"}) : "\"\"") . "))"; }
+    if ($TESTPROTO{$f} && $n->{"args"}) {
+        my $flat = 1;
+        foreach my $x (@a) { if (P2S::Analyze::arg_count($x) != 1) { $flat = 0; } }
+        if (!$flat) { return $t . "(" . proto_args($c, $n, $TESTPROTO{$f}) . ")"; }
+    }
+    return call_text($c, $n, $t);
+}
+
+# ---- methods ----
+
+my %IOMETHOD = map { $_ => 1 } qw(autoflush close getline getlines opened eof fileno binmode print printf say flush);
+
+func gen_meth($c, $n) {
+    my $inv = $n->{"inv"};
+    my $m = $n->{"name"};
+    my $mt = toks($c)->[$n->{"mtok"}];
+    if ($inv->{"k"} eq "bw" && ($inv->{"name"} eq "version" || $inv->{"name"} eq "threads")) { return unsupported($c, $n, $inv->{"name"} . "->" . $m); }
+    if ($m =~ /^SUPER::(\w+)$/) { my $s = $1; return "SUPER::" . sub_word($c, $s) . "(" . gen($c, $inv) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
+    if ($m =~ /^(.*)::(\w+)$/) { return $m . "(" . gen($c, $inv) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
+    if ($IOMETHOD{$m} && !$c->{"methsubs"}->{$m}) {
+        my $h = $inv->{"k"} eq "bw" ? ($inv->{"name"} =~ /^STD/ ? $inv->{"name"} : $c->{"fhs"}->{$inv->{"name"}} ? fh_name($c, $inv->{"name"}) : "") : $inv->{"k"} eq "un" || $inv->{"k"} eq "var" && $inv->{"sig"} eq "*" ? gen($c, $inv) : "";
+        if ($h ne "") { $h = $h; }
+        elsif ($inv->{"k"} ne "bw") { $h = gen($c, $inv); }
+        if ($h ne "") {
+            if ($m eq "autoflush" && $h =~ /^STD/) { return "core::autoflush(" . $h . ", " . ($n->{"args"} ? gen($c, $n->{"args"}) : "1") . ")"; }
+            return p5($c, "io") . "(" . $h . ", \"" . $m . "\"" . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")";
+        }
+    }
+    if ($m eq "can" && $n->{"want"} ne "b" && $inv->{"k"} eq "bw" && $n->{"args"} && defined(str_value($n->{"args"})) && $c->{"subs"}->{$inv->{"name"} . "::" . str_value($n->{"args"})}) {
+        return "\\&" . $inv->{"name"} . "::" . sub_word($c, str_value($n->{"args"}));
+    }
+    if ($m eq "can" && $n->{"want"} ne "b") { return p5($c, "can") . "(" . ($inv->{"k"} eq "bw" ? "\"" . $inv->{"name"} . "\"" : gen($c, $inv)) . ", " . gen($c, $n->{"args"}) . ")"; }
+    if (($m eq "import" || $m eq "unimport") && $inv->{"k"} eq "bw" && !$c->{"subs"}->{$inv->{"name"} . "::import"}) { return "1"; }
+    if ($m eq "VERSION" && $inv->{"k"} eq "bw") { return "\$" . $inv->{"name"} . "::VERSION"; }
+    if ($inv->{"k"} eq "bw" && $inv->{"cls"} && !$c->{"subs"}->{$inv->{"name"} . "::" . $m}) { P2S::Convert::class_used($c, $inv->{"name"}); }
+    if (($m eq "next::method" || $m eq "maybe::next::method") && $c->{"insub"} && ($c->{"insub"}->{"name"} // "") ne "") {
+        warn_at($c, $n, $m . " is written as SUPER::, which follows the parents of this class only");
+        return "SUPER::" . sub_word($c, $c->{"insub"}->{"name"}) . "(" . gen($c, $inv) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")";
+    }
+    my $it = gen($c, $inv);
+    if ($inv->{"k"} eq "str" && $it =~ /^['"]([A-Za-z_][\w:]*)['"]$/) { $it = $1; }
+    my $name = $mt->{"k"} eq "w" ? sub_word($c, $m) : $mt->{"t"};
+    if ($m eq "new" ) { $name = "new"; }
+    my $gap = ws_text(toks($c)->[$inv->{"b"} + 1]);
+    my $t = $it . $gap . "->" . $name;
+    if ($n->{"paren"}) {
+        if ($n->{"args"}) { return $t . "(" . ws_text(toks($c)->[$n->{"args"}->{"a"}]) . gen($c, $n->{"args"}) . ws_text(toks($c)->[$n->{"b"}]) . ")"; }
+        return $t . "()";
+    }
+    return $t . "()";
+}
+
+# ---- statements ----
+
+func gen_block($c, $b, $drop) {
+    return "{" . gen_stmts($c, $b->{"kids"}) . ws_text(toks($c)->[$b->{"b"}]) . "}";
+}
+
+func is_chomp_of($st, $name) {
+    # "chomp;" or "chomp $x;" with that variable
+    if ($st->{"k"} ne "expr" || $st->{"mod"}) { return 0; }
+    my $e = $st->{"e"};
+    if ($e->{"k"} ne "call" || $e->{"name"} ne "chomp") { return 0; }
+    my $a = $e->{"args"};
+    if ($a && $a->{"k"} eq "paren") { $a = $a->{"e"}; }
+    if (!$a) { return $name eq "_" ? 1 : 0; }
+    return $a->{"k"} eq "var" && $a->{"sig"} eq "\$" && $a->{"name"} eq $name ? 1 : 0;
+}
+
+func line_target($e) {
+    # [variable, <..> node] of "$x = <$fh>", "my $x = <$fh>", "<$fh>"
+    if ($e->{"k"} eq "rl") { return ["_", $e]; }
+    if ($e->{"k"} eq "call" && $e->{"name"} eq "defined" && $e->{"args"}) { my $x = $e->{"args"}; if ($x->{"k"} eq "paren") { $x = $x->{"e"}; } if ($x->{"k"} eq "asg") { return line_target($x); } return undef; }
+    if ($e->{"k"} ne "asg" || $e->{"op"} ne "=" || $e->{"r"}->{"k"} ne "rl") { return undef; }
+    my $l = $e->{"l"};
+    if ($l->{"k"} eq "my") { $l = $l->{"e"}; }
+    if ($l->{"k"} ne "var" || $l->{"sig"} ne "\$") { return undef; }
+    return [$l->{"name"}, $e->{"r"}];
+}
+
+func mark_plain($c, $r) {
+    if ($c->{"rs"} || $r->{"in"} eq "" || $r->{"in"} !~ /^\$?\w+$/ || $r->{"in"} eq "ARGV") { return 0; }
+    $r->{"plain"} = 1;
+    return 1;
+}
+
+func loop_cond($c, $e, $body) {
+    # a while condition that reads: marks it, and drops a chomp that follows
+    my $t = line_target($e);
+    if ($t) {
+        my $l = $body ? $body->{"kids"} : [];
+        if (scalar(@{$l}) && is_chomp_of($l->[0], $t->[0]) && mark_plain($c, $t->[1])) { $l->[0]->{"drop"} = 1; }
+    }
+    $e->{"loop"} = 1;
+    if ($e->{"k"} eq "rl" && !$e->{"plain"}) { return "defined(\$_ = " . gen($c, $e) . ")"; }
+    if ($e->{"k"} eq "call" && $e->{"name"} eq "readdir") { return "defined(\$_ = " . gen($c, $e) . ")"; }
+    return gen($c, $e);
+}
+
+func drop_ws($w) { if (!only_comments($w)) { return ""; } $w =~ s/\n[ \t]*$//; return $w; }
+
+func gen_stmts($c, $l) {
+    my $out = "";
+    my $n = scalar(@{$l});
+    my $tk = toks($c);
+    # lines read and then chomped
+    for (my $i = 0; $i + 1 < $n; $i++) {
+        if ($l->[$i]->{"k"} ne "expr" || $l->[$i]->{"mod"}) { next; }
+        my $t = line_target($l->[$i]->{"e"});
+        if ($t && $l->[$i]->{"e"}->{"k"} eq "asg" && is_chomp_of($l->[$i + 1], $t->[0]) && mark_plain($c, $t->[1])) { $l->[$i + 1]->{"drop"} = 1; }
+    }
+    my $skip = 0;
+    for (my $i = 0; $i < $n; $i++) {
+        my $st = $l->[$i];
+        my $w = ws_text($tk->[$st->{"a"}]);
+        if ($skip) { $skip = 0; next; }
+        if ($st->{"drop"}) { $out .= drop_ws($w); next; }
+        my $t = undef;
+        my $ev = eval_stmt($st);
+        if ($ev) {
+            my $r = gen_try($c, $st, $ev, $i + 1 < $n ? $l->[$i + 1] : undef);
+            if ($r) { $t = $r->[0]; $skip = $r->[1]; }
+        }
+        if (!defined($t)) { $t = gen_stmt($c, $st); }
+        if ($t eq "") { $out .= drop_ws($w); next; }
+        $out .= $w . $t;
+    }
+    return $out;
+}
+
+# The eval in a statement: { ev => node, h => what runs on failure, neg }
+func eval_stmt($st) {
+    if ($st->{"k"} eq "expr") {
+        my $e = $st->{"e"};
+        if ($st->{"ret"}) { return undef; }
+        if (!$st->{"mod"} && $e->{"k"} eq "evalb") { return { ev => $e }; }
+        if (!$st->{"mod"} && $e->{"k"} eq "bin" && ($e->{"op"} eq "or" || $e->{"op"} eq "||") && $e->{"l"}->{"k"} eq "evalb" && true_tail($e->{"l"})) { return { ev => $e->{"l"}, h => $e->{"r"} }; }
+        return undef;
+    }
+    if ($st->{"k"} eq "if" && scalar(@{$st->{"arms"}}) == 1) {
+        my $a = $st->{"arms"}->[0];
+        my $x = $a->{"cond"};
+        if ($a->{"word"} eq "unless" && $x->{"k"} eq "evalb" && true_tail($x)) { return { ev => $x, hb => $a->{"body"} }; }
+        if ($a->{"word"} eq "if" && $x->{"k"} eq "un" && ($x->{"op"} eq "!" || $x->{"op"} eq "not") && $x->{"e"}->{"k"} eq "evalb" && true_tail($x->{"e"})) { return { ev => $x->{"e"}, hb => $a->{"body"} }; }
+    }
+    return undef;
+}
+
+func true_tail($ev) {
+    my $l = $ev->{"body"}->{"kids"};
+    my $n = scalar(@{$l});
+    if (!$n) { return 0; }
+    my $s = $l->[$n - 1];
+    return $s->{"k"} eq "expr" && !$s->{"mod"} && $s->{"e"}->{"k"} eq "num" ? 1 : 0;
+}
+
+func is_err($n) { return $n && $n->{"k"} eq "var" && $n->{"sig"} eq "\$" && $n->{"name"} eq "@" ? 1 : 0; }
+
+func gen_try($c, $st, $ev, $next) {
+    my $e = $ev->{"ev"};
+    my $b = $e->{"body"};
+    my $skip = 0;
+    if (has_kind($b, "return", "")) { return undef; }
+    my $h = $ev->{"hb"};      # a block that runs on failure
+    my $hs = $ev->{"h"};      # or an expression
+    if ($hs && $hs->{"k"} eq "dob") { $h = $hs->{"body"}; $hs = undef; }
+    if (!$h && !$hs && $next) {
+        # eval { ... }; if ($@) { ... }
+        if ($next->{"k"} eq "if" && scalar(@{$next->{"arms"}}) == 1 && $next->{"arms"}->[0]->{"word"} eq "if" && is_err($next->{"arms"}->[0]->{"cond"})) { $h = $next->{"arms"}->[0]->{"body"}; $skip = 1; }
+        elsif ($next->{"k"} eq "expr" && $next->{"mod"} && $next->{"mod"}->{"word"} eq "if" && is_err($next->{"mod"}->{"e"}) && !$next->{"ret"}) { $hs = $next->{"e"}; $skip = 1; }
+    }
+    my @l = @{$b->{"kids"}};
+    if (true_tail($e) && ($h || $hs)) { pop(@l); }
+    my $body = gen_stmts($c, \@l);
+    if ($body =~ /[^;}\s]\s*$/) { $body .= ";"; }
+    $body = "try {" . $body;
+    my $endw = ws_text(toks($c)->[$b->{"b"}]);
+    # every other look at $@ in the file keeps the global
+    my $mine = $skip ? count_err($next) : $h ? count_err($h) : $hs ? count_err($hs) : 0;
+    $c->{"errs_done"} = ($c->{"errs_done"} // 0) + $mine;
+    my $global = ($c->{"cur_errs"} // 0) - $mine > 0 ? 1 : 0;
+    my $scopeerrs = err_scope($c, $st);
+    $global = $scopeerrs - $mine > 0 ? 1 : 0;
+    if (($h || $hs) && !$global) {
+        my $save = $c->{"errvar"};
+        $c->{"errvar"} = $c->{"errvar"} ? $c->{"errvar"} . "2" : "err";
+        if ($c->{"vars"}->{$c->{"errvar"}}) { $c->{"errvar"} = "eval_error"; }
+        my $v = $c->{"errvar"};
+        my $ht;
+        if ($h) { $ht = "{" . gen_stmts($c, $h->{"kids"}) . ws_text(toks($c)->[$h->{"b"}]) . "}"; }
+        else { $ht = "{ " . gen($c, $hs) . "; }"; }
+        $c->{"errvar"} = $save;
+        return [$body . $endw . "} catch (\$" . $v . ") " . $ht, $skip];
+    }
+    if (!$global && $scopeerrs == 0 && ($c->{"errs"} // 0) == 0) { return [$body . $endw . "} catch (\$err) { }", 0]; }
+    my $err = "\$" . p5($c, "err");
+    if ($h || $hs) {
+        my $ht;
+        if ($h) { $ht = "{ " . $err . " = \$e;" . gen_stmts($c, $h->{"kids"}) . ws_text(toks($c)->[$h->{"b"}]) . "}"; }
+        else { $ht = "{ " . $err . " = \$e; " . gen($c, $hs) . "; }"; }
+        return [$body . " " . $err . " = \"\";" . $endw . "} catch (\$e) " . $ht, $skip];
+    }
+    return [$body . " " . $err . " = \"\";" . $endw . "} catch (\$e) { " . $err . " = \$e; }", 0];
+}
+
+# how often $@ is used in the sub (or the main program) being written
+func err_scope($c, $st) {
+    my $s = $c->{"insub"};
+    if (!$s) { return $c->{"top"}->{"errs"} // 0; }
+    my $t = 0;
+    foreach my $x (@{$s->{"kids"} // []}) { $t += count_err($x); }
+    return $t;
+}
+
+func gen_try_node($c, $n) {
+    # Try::Tiny, or feature "try"
+    my $out = "try " . gen_block($c, $n->{"body"}, 0);
+    if ($n->{"catch"}) {
+        my $h = $n->{"catch"};
+        if ($n->{"var"}) { $out .= " catch (\$" . $n->{"var"} . ") " . gen_block($c, $h, 0); }
+        else {
+            # Try::Tiny gives the error in $_ and $_[0]
+            my $t = gen_stmts($c, $h->{"kids"});
+            $t =~ s/\$_\[0\]/\$_/g;
+            $out .= " catch (\$try_error) { local \$_ = \$try_error;" . $t . ws_text(toks($c)->[$h->{"b"}]) . "}";
+        }
+    }
+    elsif (!$n->{"finally"}) { $out .= " catch (\$try_error) { }"; }
+    if ($n->{"finally"}) { $out .= " finally " . gen_block($c, $n->{"finally"}, 0); }
+    if ($n->{"var"} ) { return $out; }
+    if (has_kind($n->{"body"}, "return", "")) { warn_at($c, $n, "return inside try leaves the sub in Strada (only the block with Try::Tiny)"); }
+    return $out;
+}
+
+func gen_foreach($c, $n) {
+    my $tk = toks($c);
+    my $l = $n->{"list"} ? gen($c, $n->{"list"}) : "()";
+    if ($n->{"vars"}) {
+        $c->{"rxn"}++;
+        my $v = "items" . $c->{"rxn"};
+        my @vs = @{$n->{"vars"}};
+        return "{ my \@" . $v . " = (" . $l . "); while (my (" . join(", ", map { "\$" . $_ } @vs) . ") = splice(\@" . $v . ", 0, " . scalar(@vs) . ")) " . gen_block($c, $n->{"body"}, 0) . " }";
+    }
+    if ($n->{"cont"}) { warn_at($c, $n, "the continue block of this loop does not run after next"); }
+    my $v = "";
+    if ($n->{"var"}) { my $x = $n->{"kids"}->[0]; $v = ($n->{"decl"} ? "my " : "") . "\$" . plain_name($c, $x) . " "; }
+    my $w = $tk->[$n->{"a"}]->{"t"};
+    if ($n->{"var"} && $n->{"list"}) {
+        my $wl = P2S::Convert::word_list($n->{"list"});
+        if (scalar(@{$wl // []})) { my %lp = %{$c->{"loops"} // {}}; $lp{$n->{"var"}} = $wl; $c->{"loops"} = \%lp; }
+    }
+    return $w . " " . $v . "(" . $l . ")" . ws_text($tk->[$n->{"body"}->{"a"}]) . ($n->{"cont"} ? "{" . gen_stmts($c, $n->{"body"}->{"kids"}) . gen_stmts($c, $n->{"cont"}->{"kids"}) . " }" : gen_block($c, $n->{"body"}, 0));
+}
+
+func gen_while($c, $n) {
+    my $w = $n->{"word"};
+    my $cond = $n->{"cond"} ? loop_cond($c, $n->{"cond"}, $n->{"body"}) : "1";
+    my $bw = ws_text(toks($c)->[$n->{"body"}->{"a"}]);
+    if ($n->{"cont"}) {
+        my $l = $n->{"cont"}->{"kids"};
+        my $step = scalar(@{$l}) == 1 && $l->[0]->{"k"} eq "expr" && !$l->[0]->{"mod"} ? gen($c, $l->[0]->{"e"}) : "do " . gen_block($c, $n->{"cont"}, 0);
+        return "for (; " . ($w eq "until" ? "!(" . $cond . ")" : $cond) . "; " . $step . ")" . $bw . gen_block($c, $n->{"body"}, 0);
+    }
+    return $w . " (" . $cond . ")" . $bw . gen_block($c, $n->{"body"}, 0);
+}
+
+func gen_skip($c, $n) {
+    # Test::More: skip "why", N;
+    my $e = $n->{"e"};
+    my @a = @{P2S::Analyze::args_of($e)};
+    my $why = scalar(@a) ? gen($c, $a[0]) : "\"\"";
+    my $cnt = scalar(@a) > 1 ? gen($c, $a[1]) : "1";
+    my $t = "{ foreach my \$i (1 .. " . $cnt . ") { Test::skip(" . $why . "); } last SKIP; }";
+    if ($n->{"mod"}) { return $n->{"mod"}->{"word"} . " (" . gen($c, $n->{"mod"}->{"e"}) . ") " . $t; }
+    return $t;
+}
+
+func gen_expr_stmt($c, $n) {
+    my $e = $n->{"e"};
+    my $m = $n->{"mod"};
+    my $k = $e->{"k"};
+    if ($k eq "call" && $e->{"name"} eq "skip" && ($c->{"imp"}->{"skip"} // "") eq "Test::More") { return gen_skip($c, $n); }
+    if (!$m && ($n->{"want"} eq "v" || $n->{"ret"}) && ($k eq "num" || ($k eq "call" && ($e->{"name"} eq "binmode" || $e->{"name"} eq "study")) || ($k eq "call" && $e->{"name"} eq "require" && $e->{"module"}))) { if ($k eq "call") { gen($c, $e); } if ($n->{"ret"}) { return "return " . gen($c, $e) . ";"; } return ""; }
+    # my $x; that moved to file level
+    if (($k eq "my") && !$m) {
+        my $ds = $e->{"ds"} // [];
+        if ($e->{"word"} eq "our") { gen($c, $e); return ""; }
+        if ($e->{"word"} eq "state") { return ""; }
+        if (scalar(@{$ds}) && $ds->[0]->{"cross"}) {
+            if ($n->{"attop"}) { return ""; }
+            return join(" ", map { $_->{"sig"} . ($_->{"new"} // $_->{"name"}) . ($_->{"sig"} eq "\$" ? " = undef;" : " = ();") } @{$ds});
+        }
+    }
+    if ($k eq "my" && !$m && $e->{"word"} eq "my" && $e->{"e"}->{"k"} eq "paren" && scalar(@{$e->{"ds"} // []})) {
+        my @dl = @{$e->{"ds"}};
+        my $cont = 0;
+        foreach my $d (@dl) { if ($d->{"sig"} ne "\$") { $cont = 1; } }
+        if ($cont) { return join(" ", map { "my " . $_->{"sig"} . $_->{"name"} . ";" } @dl); }
+    }
+    if ($k eq "list" && !$n->{"ret"} && $n->{"want"} eq "v") {
+        # a, b, c; as statements
+        my $t = join("; ", map { gen($c, $_) } @{$e->{"kids"}}) . ";";
+        if (!$m) { return $t; }
+        my $w = $m->{"word"};
+        return ($w eq "for" ? "foreach" : $w) . " (" . gen($c, $m->{"e"}) . ") { " . $t . " }";
+    }
+    if ($k eq "evalb" && !$n->{"ret"} && !$m) { return gen($c, $e) . ";"; }
+    if ($m && ($m->{"word"} eq "while" || $m->{"word"} eq "until") && $k ne "dob") {
+        if ($k eq "jump") { return ($m->{"word"} eq "until" ? "unless" : "if") . " (" . gen($c, $m->{"e"}) . ") { " . gen($c, $e) . "; }"; }
+        my $cond = loop_cond($c, $m->{"e"}, undef);
+        return gen($c, $e) . " " . $m->{"word"} . " " . $cond . ";";
+    }
+    my $et = gen($c, $e);
+    if ($et eq "") { return ""; }
+    if (!$m && !$n->{"ret"} && $k eq "bin" && ($e->{"op"} eq "or" || $e->{"op"} eq "||") && $e->{"r"}->{"k"} eq "bin" && $e->{"r"}->{"op"} eq "and") {
+        # A or B and next;
+        return "unless (" . gen($c, $e->{"l"}) . ") { " . gen($c, $e->{"r"}) . "; }";
+    }
+    if ($n->{"ret"}) {
+        if ($k eq "bin" && ($e->{"op"} eq "or" || $e->{"op"} eq "and" || $e->{"op"} eq "xor") || $k eq "un" && $e->{"op"} eq "not") { $et = "(" . $et . ")"; }
+        elsif ($k eq "match" || ($k eq "bin" && $e->{"op"} eq "=~")) { $et = substr(gen_return($c, { k => "return", e => $e, a => $e->{"a"}, b => $e->{"b"}, kids => [$e], line => $n->{"line"} }), 0); $et =~ s/^return //; }
+        elsif ($k eq "list") { $et = "(" . $et . ")"; }
+        $et = "return " . $et;
+    }
+    if ($et =~ /^(?:if|foreach) \(.*\}$/s) { return $m ? $m->{"word"} . " (" . gen($c, $m->{"e"}) . ") { " . $et . " }" : $et; }
+    if (substr($et, 0, 1) eq "{") { $et = "+" . $et; }
+    my $tk = toks($c);
+    my $out = $et;
+    my $i = $e->{"b"} + 1;
+    if ($m) {
+        $out .= ws_text($tk->[$i]) . $m->{"word"} . ws_text($tk->[$m->{"e"}->{"a"}]) . gen($c, $m->{"e"});
+        $i = $m->{"e"}->{"b"} + 1;
+    }
+    if ($i <= $n->{"b"}) { my $sw = ws_text($tk->[$i]); $out .= ($sw =~ /^\s*$/ ? "" : $sw) . ";"; }
+    elsif ($n->{"ret"} || $m || $c->{"semi"}) { $out .= ";"; }
+    return $out;
+}
+
+func gen_stmt($c, $n) {
+    my $k = $n->{"k"};
+    if ($k eq "expr") { return gen_expr_stmt($c, $n); }
+    if ($k eq "empty") { return ""; }
+    if ($k eq "while") { return gen_while($c, $n); }
+    if ($k eq "foreach") { return gen_foreach($c, $n); }
+    if ($k eq "try") { return gen_try_node($c, $n); }
+    if ($k eq "lexsub") {
+        my $v = "\$" . $n->{"name"} . "_sub";
+        return ($c->{"insub"} ? "my " . $v . "; " : (need_our($c, $c->{"pkg"}, "\$", $n->{"name"} . "_sub") // "")) . $v . " = " . gen($c, $n->{"e"}) . ";";
+    }
+    if ($k eq "yada") { return p5($c, "die") . "(\"Unimplemented\");"; }
+    if ($k eq "sub") { return gen($c, $n); }
+    if ($k eq "fwd") { return ""; }
+    if ($k eq "label") {
+        if (!$n->{"st"}) { my $l0 = toks($c)->[$n->{"a"}]->{"t"}; $l0 =~ s/\s*:$//; return $c->{"gotos"}->{$l0} ? $l0 . ":" : ""; }
+        my $t = gen_stmt($c, $n->{"st"});
+        my $l = toks($c)->[$n->{"a"}]->{"t"};
+        $l =~ s/\s*:$//;
+        if ($t eq "") { return $c->{"gotos"}->{$l} ? $l . ":" : ""; }
+        if ($n->{"st"}->{"k"} eq "expr" && !$c->{"gotos"}->{$l}) { return $t; }
+        my $lw = ws_text(toks($c)->[$n->{"st"}->{"a"}]);
+        return $l . ":" . ($lw =~ /#/ ? $lw : " ") . $t;
+    }
+    if ($k eq "bare") {
+        if (scalar(@{$n->{"kids"}}) > 1) { warn_at($c, $n, "a continue block after a bare block"); }
+        return gen_block($c, $n->{"body"}, 0);
+    }
+    if ($k eq "use") { my $u = P2S::Convert::gen_use($c, $n); if ($u ne "") { push(@{$c->{"subsout"}}, { pkg => $c->{"pkg"}, text => $u }); } return ""; }
+    if ($k eq "format") { warn_at($c, $n, "format / write is not supported: the format is left out"); return ""; }
+    if ($k eq "given") { $c->{"givens"}++; my $t = "foreach (scalar(" . gen($c, $n->{"e"}) . "))" . " " . gen_block($c, $n->{"body"}, 0); $c->{"givens"}--; return $t; }
+    if ($k eq "when" || $k eq "default") {
+        my $t = "{" . gen_stmts($c, $n->{"body"}->{"kids"}) . ws_text(toks($c)->[$n->{"body"}->{"b"}]) . "    next;" . ws_text(toks($c)->[$n->{"body"}->{"b"}]) . "}";
+        if ($k eq "default") { return $t; }
+        my $e = $n->{"e"};
+        my $ek = $e->{"k"};
+        my $cond = $ek eq "match" || ($ek eq "bin" && $e->{"op"} ne "." && $e->{"op"} ne "+" && $e->{"op"} ne "-") || ($ek eq "un" && ($e->{"op"} eq "!" || $e->{"op"} eq "not")) || $ek eq "ft" || ($ek eq "call" && ($e->{"name"} eq "defined" || $e->{"name"} eq "exists")) ? gen($c, $e) : p5($c, "smartmatch") . "(\$_, " . ref_or_value($c, $e) . ")";
+        return "if (" . $cond . ") " . $t;
+    }
+    if ($k eq "package") { warn_at($c, $n, "a package statement inside a block"); return ""; }
+    if ($k eq "phase") { return $n->{"name"} . " " . gen_block($c, $n->{"body"}, 0); }
+    if ($k eq "if") {
+        my $last = $n->{"arms"}->[0];
+        return generic($c, $n);
+    }
+    return generic($c, $n);
+}

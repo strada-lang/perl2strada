@@ -1,1 +1,104 @@
 # perl2strada
+
+Converts Perl 5 programs and modules to [Strada](https://github.com/strada-lang).
+Written in Strada.
+
+The output is meant to be read and worked on: names, layout and comments stay
+as they were in the Perl file. What cannot be converted gets a note with its
+line number.
+
+```perl
+sub total {
+    my ($self, %opt) = @_;
+    my $sum = 0;
+    $sum += $_->{price} * $_->{qty} for @{$self->{items}};   # net
+    return $opt{tax} ? $sum * 1.2 : $sum;
+}
+```
+
+becomes
+
+```strada
+func total($self, %opt) {
+    my $sum = 0;
+    $sum += $_->{price} * $_->{qty} for @{$self->{items}};   # net
+    return $opt{tax} ? $sum * 1.2 : $sum;
+}
+```
+
+## Build
+
+```bash
+make                    # needs `strada`; `make STRADA=/path/to/strada` for another one
+make test               # needs perl and python3
+make install            # PREFIX=/usr/local
+```
+
+It needs a Strada from 2026-12-29 or later. Older versions have bugs that
+converted programs run into (`SUPER::new` called with a class name, for one).
+
+## Use
+
+```bash
+perl2strada prog.pl                     # to standard output
+perl2strada prog.pl -o prog.strada
+perl2strada -r -d out prog.pl           # also its own modules, to out/lib
+perl2strada -r -I lib -d out bin/prog.pl
+cd out && strada -r prog.strada
+```
+
+`-c` puts the notes on top of the output, `-q` leaves them out. Exit status: 0
+converted, 1 converted with notes, 2 a file could not be read or parsed.
+
+`use lib` paths are relative to the current directory in Strada, so build the
+result from its own directory.
+
+### The package P5
+
+Some of Perl's behaviour has no direct counterpart: messages that end in
+`at FILE line N.`, `$@` after `eval`, `$?`, `@ARGV` read by `<>`, and so on.
+Those become calls into a small package, `P5`. A single program gets only the
+functions it uses, at the end of the file. With modules, all of `P5` is written
+to `lib/P5.strada`.
+
+## What a note means
+
+- **"... is not supported: this throws when it is reached"**: the place holds
+  `P5::unsupported("...")`. The rest of the program works.
+- **any other note**: the converted code runs, but look at that line.
+
+Not supported:
+
+- `eval` of a string, source filters, `format` / `write`
+- symbol tables, most typeglob assignments (`*name = sub {...}` works), `tie`
+  on file handles
+- `(?{ code })` in patterns, `` $` `` and `$'`, setting `$;`
+- `local` on a slice, `delete local`, `use integer`, `use bigint`, `threads`
+- XS modules, Moose and Moo
+- modules that neither Strada nor the program brings along: the `use` line
+  stays, and compiling names the module
+
+## Differences without a note
+
+- `@_` holds copies: `$_[0] = ...` does not change the caller's variable.
+- `rand` gives other numbers for the same `srand`, and hash order differs.
+- A comparison that is false is `0` when it is stored and printed later (Perl:
+  the empty string).
+- `print` writes characters as UTF-8. Perl writes Latin-1 for characters up to
+  255 unless the handle has a layer.
+- Strada's modules stand in for Perl's modules of the same name. Each one lists
+  its differences at the top of its file.
+
+Test the result against the Perl program before relying on it.
+
+## Layout
+
+| File | |
+|------|-|
+| `lib/P2S/Parser.strada` | tokens and syntax tree, with white space and comments |
+| `lib/P2S/Interp.strada` | strings and patterns with variables in them |
+| `lib/P2S/Analyze.strada` | scopes, contexts, parameters |
+| `lib/P2S/Gen.strada` | expressions and statements |
+| `lib/P2S/Convert.strada` | files, packages, modules |
+| `lib/P2S/Helpers.strada` | the source of `P5` |
+| `t/run.py` | converts, runs and compares with perl; takes files of your own |

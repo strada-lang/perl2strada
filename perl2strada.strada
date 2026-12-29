@@ -1,0 +1,118 @@
+#!/usr/bin/env strada
+# perl2strada - converts Perl 5 programs and modules to Strada.
+
+use lib "lib";
+use P2S::Convert;
+use P2S::Helpers;
+
+package main;
+
+func usage($code) {
+    my $t = <<'USAGE';
+usage: perl2strada [options] FILE.pl          write the converted program to standard output
+       perl2strada [options] FILE.pl -o OUT   write it to the file OUT
+       perl2strada [options] FILE... -d DIR   write each FILE to DIR/NAME.strada
+
+  -o FILE        output file
+  -d DIR         output directory
+  -r             also convert the program's own modules that it uses, to DIR/lib
+                 (needs -d)
+  -I DIR         look for the program's modules here too
+  -q             no notes on standard error
+  -c             add the notes to the output as comments at the top
+  -h, --help     this text
+
+Notes say what needs a look, with the line in the Perl file. The exit status is
+0 when everything was converted, 1 when there are notes, 2 when a file could
+not be read or parsed.
+USAGE
+    if ($code) { print(STDERR, $t); } else { print($t); }
+    exit($code);
+}
+
+func write_file($path, $text) {
+    my $dir = core::dirname($path);
+    make_dir($dir);
+    my $fh = core::open($path, "w");
+    if (!defined($fh)) { say(STDERR, "perl2strada: cannot write " . $path . ": " . $!); exit(2); }
+    print($fh, $text);
+    close($fh);
+}
+
+func make_dir($d) {
+    if ($d eq "" || $d eq "." || -d $d) { return; }
+    make_dir(core::dirname($d));
+    core::mkdir($d, 0777);
+}
+
+func main() int {
+    my @files;
+    my @dirs;
+    my $out = "";
+    my $dir = "";
+    my $follow = 0;
+    my $quiet = 0;
+    my $notes = 0;
+    my @args = @ARGV;
+    while (scalar(@args)) {
+        my $a = shift(@args);
+        if ($a eq "-h" || $a eq "--help") { usage(0); }
+        elsif ($a eq "-o" || $a eq "-d" || $a eq "-I") {
+            if (!scalar(@args)) { usage(2); }
+            my $v = shift(@args);
+            if ($a eq "-o") { $out = $v; } elsif ($a eq "-d") { $dir = $v; } else { push(@dirs, $v); }
+        }
+        elsif ($a =~ /^-I(.+)/) { push(@dirs, $1); }
+        elsif ($a eq "-r") { $follow = 1; }
+        elsif ($a eq "-q") { $quiet = 1; }
+        elsif ($a eq "-c") { $notes = 1; }
+        elsif ($a =~ /^-./) { say(STDERR, "perl2strada: unknown option " . $a); usage(2); }
+        else { push(@files, $a); }
+    }
+    if (!scalar(@files) || ($out ne "" && scalar(@files) > 1) || ($follow && $dir eq "")) { usage(2); }
+    my $status = 0;
+    my %done;
+    my $helpers = 0;
+    my @todo = map { { path => $_, to => "" } } @files;
+    while (scalar(@todo)) {
+        my $j = shift(@todo);
+        my $f = $j->{"path"};
+        if ($done{$f}) { next; }
+        $done{$f} = 1;
+        my $src = $f eq "-" ? core::slurp_fh(STDIN) : core::slurp($f);
+        if (!defined($src)) { say(STDERR, "perl2strada: cannot read " . $f . ": " . $!); $status = 2; next; }
+        my $r;
+        try { $r = P2S::Convert::convert($src, $f, { dirs => \@dirs }); }
+        catch ($e) { chomp($e); say(STDERR, $e); $status = 2; next; }
+        my @w = @{$r->{"warnings"}};
+        my $text = $r->{"text"};
+        if ($notes && scalar(@w)) {
+            my $c = "# perl2strada: look at these places (lines of " . $f . "):\n" . join("", map { "#   " . $_->{"line"} . ": " . $_->{"msg"} . "\n" } @w);
+            if ($text =~ /^#![^\n]*\n/) { my $h = $&; $text = $h . $c . substr($text, length($h)); } else { $text = $c . $text; }
+        }
+        my $to = $j->{"to"};
+        if ($to eq "") {
+            if ($out ne "") { $to = $out; }
+            elsif ($dir ne "") { my $b = core::basename($f); $b =~ s/\.(?:pl|pm|t|cgi|perl)$//; $to = $dir . "/" . $b . ".strada"; }
+        }
+        if ($to eq "") { print($text); }
+        else { write_file($to, $text); }
+        if ($text =~ /^use P5;/m) { $helpers = 1; }
+        if (!$quiet) { foreach my $x (@w) { say(STDERR, $f . ":" . $x->{"line"} . ": " . $x->{"msg"}); } }
+        if (scalar(@w) && $status == 0) { $status = 1; }
+        foreach my $m (sort(keys(%{$r->{"modules"}}))) {
+            my $p = $r->{"modules"}->{$m};
+            if ($p eq "") { next; }
+            my $rel = $m;
+            $rel =~ s/::/\//g;
+            if ($follow) { push(@todo, { path => $p, to => $dir . "/lib/" . $rel . ".strada" }); }
+            elsif (!$quiet) { say(STDERR, $f . ": uses " . $m . " (" . $p . "): convert it too, or use -r"); }
+        }
+    }
+    if ($helpers) {
+        my $to = $dir ne "" ? $dir . "/lib/P5.strada" : $out ne "" ? core::dirname($out) . "/P5.strada" : "P5.strada";
+        write_file($to, P2S::Helpers::all());
+        if (!$quiet) { say(STDERR, "perl2strada: wrote " . $to . " (the module P5 the converted files use)"); }
+    }
+    return $status;
+}

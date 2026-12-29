@@ -1,0 +1,1495 @@
+# P2S::Parser - reads Perl 5 source for conversion.
+#
+# The parser asks for one token at a time and says whether it expects a term or
+# an operator (what decides if "/" divides or starts a pattern), as perl does.
+# Every token keeps the white space and comments in front of it, and every node
+# knows its first and last token (a, b) and the nodes inside it (kids). So text
+# that needs no change can be written out exactly as it was.
+#
+# Tokens: k (kind), t (text), ws (what stands before it), line, and per kind:
+#   w   word           v  variable: sig, name       n  number     o  operator
+#   cast  $ @ % & * $# in front of a { or a $
+#   q   quote-like: op ('' for plain quotes), open, close, body, body2, flags,
+#       interp (1: variables in it are looked at)
+#   hd  here-document: id, tag, quote, indent, body
+# Nodes: k, a, b, kids and per kind the fields set below.
+#
+# A here-document's body leaves the mark \x01ID\x02 where it stood.
+
+package P2S::Parser;
+
+my %BINOP = (
+    "=~" => 20, "!~" => 20, "*" => 19, "/" => 19, "%" => 19, "x" => 19,
+    "+" => 18, "-" => 18, "." => 18, "<<" => 17, ">>" => 17, "isa" => 15,
+    "<" => 15, ">" => 15, "<=" => 15, ">=" => 15, "lt" => 15, "gt" => 15, "le" => 15, "ge" => 15,
+    "==" => 14, "!=" => 14, "<=>" => 14, "eq" => 14, "ne" => 14, "cmp" => 14, "~~" => 14,
+    "&" => 13, "|" => 12, "^" => 12, "&&" => 11, "||" => 10, "//" => 10,
+    ".." => 9, "..." => 9, "?" => 8, "=" => 7, "," => 6, "=>" => 6,
+    "and" => 4, "or" => 3, "xor" => 3
+);
+my %ASSIGN = ("=" => 1, "+=" => 1, "-=" => 1, "*=" => 1, "/=" => 1, ".=" => 1, "%=" => 1, "x=" => 1,
+    "&=" => 1, "|=" => 1, "^=" => 1, "<<=" => 1, ">>=" => 1, "**=" => 1, "||=" => 1, "&&=" => 1, "//=" => 1);
+my %OPWORD = map { $_ => 1 } qw(x lt gt le ge eq ne cmp and or xor isa if unless while until for foreach);
+my %QUOTE = map { $_ => 1 } qw(q qq qw qx m qr s tr y);
+my %CLOSER = ("(" => ")", "[" => "]", "{" => "}", "<" => ">");
+# one optional argument, binding tighter than comparison
+my %UNARY = map { $_ => 1 } qw(defined ref scalar lc uc lcfirst ucfirst length chr ord int abs sqrt sin cos exp log hex oct
+    rand srand quotemeta chomp chop chdir rmdir readlink shift pop keys values each delete exists undef caller
+    localtime gmtime sleep exit umask close closedir readdir rewinddir fileno eof tell lock require stat lstat
+    chroot alarm fc readline getpwnam getpwuid getgrnam getgrgid gethostbyname study pos untie tied getc);
+my %NULLARY = map { $_ => 1 } qw(time times wait wantarray fork getppid __FILE__ __LINE__ __PACKAGE__ __SUB__ break);
+my %LISTOP = map { $_ => 1 } qw(print printf say push unshift splice join split sprintf die warn return reverse unlink open
+    opendir mkdir rename link symlink chmod chown utime kill system exec pack unpack index rindex substr atan2 bless
+    binmode seek read sysread syswrite sysopen sysseek truncate waitpid select tie vec sprintf crypt flock printf local
+    fcntl ioctl pipe socket connect bind listen accept shutdown send recv setsockopt getsockopt formline glob dump
+    map grep sort seekdir telldir);
+
+func new_parser($src, $file, $line) {
+    my @c = split(//, $src);
+    my %known;
+    return { src => $src, c => \@c, n => scalar(@c), pos => 0, line => $line, file => $file, toks => [],
+             pend => [], hdn => 0, hds => {}, known => \%known, tail => undef, protos => {}, over => {}, lex => {} };
+}
+
+func fail($p, $msg) {
+    die($p->{"file"} . ":" . $p->{"line"} . ": " . $msg . "\n");
+}
+
+# ---- characters ----
+
+func at($p, $i) { return $i < $p->{"n"} ? $p->{"c"}->[$i] : ""; }
+func is_word1($ch) { return $ch =~ /^[A-Za-z_]/ ? 1 : 0; }
+func is_wordc($ch) { return $ch =~ /^\w/ ? 1 : 0; }
+
+func read_word($p, $i) {
+    my $j = $i;
+    while (is_wordc(at($p, $j))) { $j++; }
+    return substr($p->{"src"}, $i, $j - $i);
+}
+
+# a name with :: in it, from position $i
+func read_name($p, $i) {
+    my $j = $i;
+    while (1) {
+        my $ch = at($p, $j);
+        if (is_wordc($ch)) { $j++; next; }
+        if ($ch eq ":" && at($p, $j + 1) eq ":" && at($p, $j + 2) ne ":") {
+            if (is_wordc(at($p, $j + 2)) || $j > $i) { $j += 2; next; }
+        }
+        last;
+    }
+    return substr($p->{"src"}, $i, $j - $i);
+}
+
+func newlines($s) { my $n = () = $s =~ /\n/g; return $n; }
+
+# ---- white space, comments, POD and here-document bodies ----
+
+func skip_ws($p) {
+    my $i = $p->{"pos"};
+    my $out = "";
+    my $start = $i;
+    while ($i < $p->{"n"}) {
+        my $ch = $p->{"c"}->[$i];
+        if ($ch eq " " || $ch eq "\t" || $ch eq "\r" || $ch eq "\f") { $i++; next; }
+        if ($ch eq "\n") {
+            $i++;
+            $p->{"line"}++;
+            if (scalar(@{$p->{"pend"}}) > 0) {
+                $out .= substr($p->{"src"}, $start, $i - $start);
+                $p->{"pos"} = $i;
+                foreach my $hd (@{$p->{"pend"}}) { $out .= read_heredoc($p, $hd); }
+                $p->{"pend"} = [];
+                $i = $p->{"pos"};
+                $start = $i;
+            }
+            next;
+        }
+        if ($ch eq "#") {
+            while ($i < $p->{"n"} && $p->{"c"}->[$i] ne "\n") { $i++; }
+            next;
+        }
+        if ($ch eq "=" && ($i == 0 || $p->{"c"}->[$i - 1] eq "\n") && is_word1(at($p, $i + 1))) {
+            my $e = index($p->{"src"}, "\n=cut", $i);
+            my $f = $e < 0 ? $p->{"n"} : index($p->{"src"}, "\n", $e + 1);
+            if ($f < 0) { $f = $p->{"n"}; }
+            $p->{"line"} += newlines(substr($p->{"src"}, $i, $f - $i));
+            $i = $f;
+            next;
+        }
+        last;
+    }
+    $out .= substr($p->{"src"}, $start, $i - $start);
+    $p->{"pos"} = $i;
+    return $out;
+}
+
+func read_heredoc($p, $hd) {
+    my $body = "";
+    my @lines;
+    $hd->{"bline"} = $p->{"line"};
+    while (1) {
+        if ($p->{"pos"} >= $p->{"n"}) { fail($p, "no end for the here-document " . $hd->{"tag"}); }
+        my $e = index($p->{"src"}, "\n", $p->{"pos"});
+        my $last = $e < 0 ? 1 : 0;
+        if ($last) { $e = $p->{"n"}; }
+        my $l = substr($p->{"src"}, $p->{"pos"}, $e - $p->{"pos"});
+        $p->{"pos"} = $last ? $e : $e + 1;
+        $p->{"line"}++;
+        my $cmp = $l;
+        if ($hd->{"indent"}) { $cmp =~ s/^\s+//; }
+        $cmp =~ s/\r$//;
+        if ($cmp eq $hd->{"tag"}) { $hd->{"endline"} = $l; last; }
+        push(@lines, $l);
+    }
+    $hd->{"body"} = scalar(@lines) ? join("\n", @lines) . "\n" : "";
+    return "\x01" . $hd->{"id"} . "\x02";
+}
+
+# ---- tokens ----
+
+func peek($p, $term) {
+    my $la = $p->{"la"};
+    if ($la) {
+        if ($la->{"term"} == $term || !$la->{"amb"}) { return $la; }
+        # the same place, read the other way
+        $p->{"pos"} = $la->{"p0"};
+        $p->{"line"} = $la->{"line"};
+        while (scalar(@{$p->{"pend"}}) > $la->{"pend0"}) { pop(@{$p->{"pend"}}); }
+    }
+    my $ws = $la ? $la->{"ws"} : skip_ws($p);
+    my $p0 = $p->{"pos"};
+    my $line = $p->{"line"};
+    my $pend0 = scalar(@{$p->{"pend"}});
+    my $t = $p0 >= $p->{"n"} ? { k => "eof", t => "" } : lex($p, $term);
+    $t->{"ws"} = $ws;
+    $t->{"p0"} = $p0;
+    $t->{"line"} = $line;
+    $t->{"pend0"} = $pend0;
+    $t->{"term"} = $term;
+    my $ch = at($p, $p0);
+    $t->{"amb"} = ($t->{"k"} eq "w" && !$OPWORD{$t->{"t"}} && !$QUOTE{$t->{"t"}}) || $ch eq "\"" || $ch eq "'" || $ch eq "(" || $ch eq ")"
+        || $ch eq ";" || $ch eq "]" || $ch eq "}" || $ch eq "," || $ch eq "[" || $ch eq "{" ? 0 : 1;
+    $p->{"la"} = $t;
+    return $t;
+}
+
+func take($p, $term) {
+    my $t = peek($p, $term);
+    push(@{$p->{"toks"}}, $t);
+    $p->{"la"} = undef;
+    return $t;
+}
+
+func here($p) { return scalar(@{$p->{"toks"}}); }
+
+func tok_op($p, $len) {
+    my $t = substr($p->{"src"}, $p->{"pos"}, $len);
+    $p->{"pos"} += $len;
+    return { k => "o", t => $t };
+}
+
+# the text between delimiters; the position is on the opening one
+func read_delim($p) {
+    my $open = at($p, $p->{"pos"});
+    my $close = $CLOSER{$open} // $open;
+    my $i = $p->{"pos"} + 1;
+    my $depth = 1;
+    my $from = $i;
+    while (1) {
+        if ($i >= $p->{"n"}) { fail($p, "no closing " . $close); }
+        my $ch = $p->{"c"}->[$i];
+        if ($ch eq "\\") { $i += 2; next; }
+        if ($ch eq $close) { $depth--; if ($depth == 0) { last; } }
+        elsif ($ch eq $open) { $depth++; }
+        $i++;
+    }
+    my $body = substr($p->{"src"}, $from, $i - $from);
+    $p->{"line"} += newlines($body);
+    $p->{"pos"} = $i + 1;
+    return ($open, $close, $body);
+}
+
+func read_flags($p) {
+    my $f = "";
+    while (at($p, $p->{"pos"}) =~ /^[a-z]/) { $f .= at($p, $p->{"pos"}); $p->{"pos"}++; }
+    return $f;
+}
+
+func lex_quote($p, $op, $i) {
+    # $i: where the delimiter is (white space in between is dropped)
+    my $from = $p->{"pos"};
+    $p->{"pos"} = $i;
+    my ($o, $c, $body) = read_delim($p);
+    my $t = { k => "q", op => $op, open => $o, close => $c, body => $body, flags => "" };
+    if ($op eq "s" || $op eq "tr" || $op eq "y") {
+        if ($o ne $c) {
+            while (at($p, $p->{"pos"}) =~ /^\s/) { if (at($p, $p->{"pos"}) eq "\n") { $p->{"line"}++; } $p->{"pos"}++; }
+        } else {
+            $p->{"pos"}--;
+        }
+        my ($o2, $c2, $b2) = read_delim($p);
+        $t->{"open2"} = $o2;
+        $t->{"close2"} = $c2;
+        $t->{"body2"} = $b2;
+    }
+    if ($op eq "m" || $op eq "qr" || $op eq "s" || $op eq "tr" || $op eq "y") { $t->{"flags"} = read_flags($p); }
+    $t->{"interp"} = $o eq "'" || $op eq "q" || $op eq "qw" || $op eq "tr" || $op eq "y" ? 0 : 1;
+    $t->{"t"} = substr($p->{"src"}, $from, $p->{"pos"} - $from);
+    return $t;
+}
+
+func fat_follows($p, $i) {
+    while (at($p, $i) =~ /^\s/) { $i++; }
+    return at($p, $i) eq "=" && at($p, $i + 1) eq ">" ? 1 : 0;
+}
+
+func lex($p, $term) {
+    my $i = $p->{"pos"};
+    my $ch = at($p, $i);
+    my $c1 = at($p, $i + 1);
+    if (is_word1($ch)) { return lex_word($p, $term, $i); }
+    if ($term && $ch eq ":" && at($p, $i + 1) eq ":" && is_word1(at($p, $i + 2))) {
+        # ::name(...) is main::name(...)
+        my $n = read_word($p, $i + 2);
+        $p->{"pos"} = $i + 2 + length($n);
+        return { k => "w", t => "main::" . $n, fat => 0 };
+    }
+    if ($ch =~ /^[0-9]/ || ($term && $ch eq "." && $c1 =~ /^[0-9]/)) { return lex_number($p, $i); }
+    if ($ch eq "\$") { return lex_dollar($p, $i); }
+    if ($ch eq "@") { return lex_at($p, $i, $term); }
+    if ($ch eq "\"" || $ch eq "'" || $ch eq "`") {
+        my $q = lex_quote($p, $ch eq "`" ? "qx" : "", $i);
+        $q->{"interp"} = $ch eq "'" ? 0 : 1;
+        return $q;
+    }
+    if ($term) {
+        if ($ch eq "/") { return lex_quote($p, "m", $i); }
+        if ($ch eq "%" || $ch eq "&") {
+            if (is_word1($c1) || ($c1 eq ":" && at($p, $i + 2) eq ":")) {
+                my $nm = read_name($p, $i + 1);
+                $p->{"pos"} = $i + 1 + length($nm);
+                return { k => "v", sig => $ch, name => $nm, t => $ch . $nm };
+            }
+            if ($c1 eq "\$" || $c1 eq "{") { $p->{"pos"}++; return { k => "cast", t => $ch }; }
+            if ($ch eq "%" && $c1 eq " ") {
+                # keys % {$r}
+                my $j = $i + 1;
+                while (at($p, $j) eq " ") { $j++; }
+                if (at($p, $j) eq "{") { $p->{"pos"} = $j; return { k => "cast", t => $ch }; }
+            }
+            if ($ch eq "%" && $c1 =~ /^[+\-!^]/) {
+                $p->{"pos"} += 2;
+                return { k => "v", sig => "%", name => $c1, t => "%" . $c1 };
+            }
+        }
+        if ($ch eq "*" && index("+,-/&!.@0;\\", $c1) >= 0 && $c1 ne "") { $p->{"pos"} += 2; return { k => "v", sig => "*", name => $c1, t => "*" . $c1 }; }
+        if ($ch eq "*" && (is_word1($c1) || $c1 eq "{" || $c1 eq "\$")) {
+            if (!is_word1($c1)) { $p->{"pos"}++; return { k => "cast", t => "*" }; }
+            my $nm = read_name($p, $i + 1);
+            $p->{"pos"} = $i + 1 + length($nm);
+            return { k => "v", sig => "*", name => $nm, t => "*" . $nm };
+        }
+        if ($ch eq "<") {
+            if ($c1 eq "<") {
+                my $h = lex_heredoc($p, $i);
+                if ($h) { return $h; }
+            }
+            my $e = index($p->{"src"}, ">", $i);
+            my $in = $e > 0 ? substr($p->{"src"}, $i + 1, $e - $i - 1) : "\n";
+            if ($c1 eq "<" && substr($p->{"src"}, $i, 4) eq "<<>>") { $p->{"pos"} += 4; return { k => "rl", t => "<<>>", in => "" }; }
+            if ($in !~ /\n/) { $p->{"pos"} = $e + 1; return { k => "rl", t => "<" . $in . ">", in => $in }; }
+        }
+        if ($ch eq "-" && $c1 =~ /^[a-zA-Z]/ && !is_wordc(at($p, $i + 2)) && index("rwxoRWXOezsfdlpSbcugktTBAMC", $c1) >= 0 && !fat_follows($p, $i + 2)) {
+            my $j = $i + 2;
+            while (at($p, $j) =~ /^[ \t]/) { $j++; }
+            if (index(",=)}", at($p, $j)) < 0 || at($p, $j) eq "") { $p->{"pos"} += 2; return { k => "ft", t => "-" . $c1 }; }
+        }
+    }
+    my $s3 = substr($p->{"src"}, $i, 3);
+    if ($s3 eq "<=>" || $s3 eq "**=" || $s3 eq "||=" || $s3 eq "&&=" || $s3 eq "//=" || $s3 eq "..." || $s3 eq "<<=" || $s3 eq ">>=") { return tok_op($p, 3); }
+    my $s2 = substr($s3, 0, 2);
+    if (index(" => -> ++ -- ** =~ !~ == != <= >= && || // .. :: += -= *= /= .= %= x= &= |= ^= << >> ~~ ", " " . $s2 . " ") >= 0 && length($s2) == 2) { return tok_op($p, 2); }
+    if (index("+-*/%=<>!~\\?:.,;()[]{}&|^", $ch) >= 0) { return tok_op($p, 1); }
+    fail($p, "unexpected character " . $ch);
+}
+
+func lex_word($p, $term, $i) {
+    if (!$term) {
+        # an operator place: "x3" and "x=" are the operator x
+        my $w = read_word($p, $i);
+        if ($w =~ /^x\d+$/) { $p->{"pos"} = $i + 1; return { k => "w", t => "x" }; }
+        if ($w eq "x" && at($p, $i + 1) eq "=" && at($p, $i + 2) ne "=" && at($p, $i + 2) ne "~") { return tok_op($p, 2); }
+        if ($OPWORD{$w}) { $p->{"pos"} = $i + length($w); return { k => "w", t => $w, fat => fat_follows($p, $p->{"pos"}) }; }
+    }
+    my $n = read_name($p, $i);
+    if ($n =~ /^CORE::([a-z]+)$/ && is_builtin($1)) { my $b = $1; $p->{"pos"} = $i + length($n); return { k => "w", t => $b, fat => 0 }; }
+    if ($term && $QUOTE{$n} && !$p->{"noq"} && !fat_follows($p, $i + length($n))) {
+        my $j = $i + length($n);
+        my $sp = 0;
+        while (at($p, $j) =~ /^\s/) { $j++; $sp = 1; }
+        my $d = at($p, $j);
+        if ($d ne "" && !is_wordc($d) && $d ne ")" && !($sp && ($d eq "," || $d eq ";")) && !($d eq "=" && ($sp || at($p, $j + 1) eq "=")) && !($d eq "#" && $sp)) {
+            return lex_quote($p, $n, $j);
+        }
+    }
+    $p->{"pos"} = $i + length($n);
+    if ($n eq "__END__" || $n eq "__DATA__") {
+        my $e = index($p->{"src"}, "\n", $i);
+        $p->{"tail"} = $e < 0 ? "" : substr($p->{"src"}, $e + 1);
+        $p->{"tailword"} = $n;
+        $p->{"pos"} = $p->{"n"};
+        return { k => "eof", t => "" };
+    }
+    return { k => "w", t => $n, fat => fat_follows($p, $p->{"pos"}) };
+}
+
+func lex_number($p, $i) {
+    my $j = $i;
+    my $s = substr($p->{"src"}, $i, 80);
+    my $t = "";
+    if ($s =~ /^(0[xX][0-9a-fA-F_]*(?:\.[0-9a-fA-F_]*)?[pP][+-]?\d+|0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+)/) { $t = $1; }
+    elsif ($s =~ /^(\d[\d_]*(?:\.(?!\.)[\d_]*)?(?:[eE][+-]?\d+)?|\.\d[\d_]*(?:[eE][+-]?\d+)?)/) { $t = $1; }
+    $p->{"pos"} = $i + length($t);
+    return { k => "n", t => $t };
+}
+
+func lex_dollar($p, $i) {
+    my $c1 = at($p, $i + 1);
+    my $c2 = at($p, $i + 2);
+    if ($c1 eq "#") {
+        if ($c2 eq "{" || $c2 eq "\$") { $p->{"pos"} += 2; return { k => "cast", t => "\$#" }; }
+        if (is_word1($c2) || $c2 eq ":") {
+            my $nm = read_name($p, $i + 2);
+            $p->{"pos"} = $i + 2 + length($nm);
+            return { k => "v", sig => "\$#", name => $nm, t => "\$#" . $nm };
+        }
+    }
+    if (is_word1($c1) || ($c1 eq ":" && $c2 eq ":" && is_word1(at($p, $i + 3)))) {
+        my $nm = read_name($p, $i + 1);
+        if ($nm =~ /::$/ && at($p, $i + 1 + length($nm)) ne "{") { $nm = substr($nm, 0, length($nm) - 2); }
+        $p->{"pos"} = $i + 1 + length($nm);
+        if ($nm =~ /^(?:main)?::(\d+)$/) { $nm = $1; }
+        if (($nm eq "main" || $nm eq "") && at($p, $p->{"pos"}) eq ":" && at($p, $p->{"pos"} + 2) =~ /^[0-9!@,;\/]/) {
+            # $main::0 is $0
+            my $x = at($p, $p->{"pos"} + 2);
+            $p->{"pos"} += 3;
+            return { k => "v", sig => "\$", name => $x, t => "\$" . $x };
+        }
+        return { k => "v", sig => "\$", name => $nm, t => "\$" . $nm };
+    }
+    if ($c1 =~ /^[0-9]/) {
+        my $j = $i + 1;
+        while (at($p, $j) =~ /^[0-9]/) { $j++; }
+        my $nm = substr($p->{"src"}, $i + 1, $j - $i - 1);
+        $p->{"pos"} = $j;
+        return { k => "v", sig => "\$", name => $nm, t => "\$" . $nm };
+    }
+    if ($c1 eq "{") {
+        my $b = braced_name($p, $i + 1);
+        if ($b) { $p->{"pos"} = $b->[1]; return { k => "v", sig => "\$", name => $b->[0], t => "\${" . $b->[0] . "}", br => 1 }; }
+        $p->{"pos"}++;
+        return { k => "cast", t => "\$" };
+    }
+    if ($c1 eq "\$" && (is_word1($c2) || $c2 eq "\$" || $c2 eq "{" || $c2 eq ":")) { $p->{"pos"}++; return { k => "cast", t => "\$" }; }
+    if ($c1 eq "^" && $c2 =~ /^[A-Z]/) { $p->{"pos"} += 3; return { k => "v", sig => "\$", name => "^" . $c2, t => "\$^" . $c2 }; }
+    if ($c1 eq ":" && $c2 eq ":" && at($p, $i + 3) eq "{") { $p->{"pos"} += 3; return { k => "v", sig => "\$", name => "main::", t => "\$::" }; }
+    if ($c1 =~ /^\s/ || $c1 eq "") {
+        my $j = $i + 1;
+        while (at($p, $j) =~ /^\s/) { $j++; }
+        if (at($p, $j) eq "{") { $p->{"pos"} = $j; return { k => "cast", t => "\$" }; }
+        fail($p, "a lone \$");
+    }
+    $p->{"pos"} += 2;
+    return { k => "v", sig => "\$", name => $c1, t => "\$" . $c1 };
+}
+
+# ${name} or ${^NAME}: [name, position after it]
+func braced_name($p, $i) {
+    my $j = $i + 1;
+    while (at($p, $j) =~ /^\s/) { $j++; }
+    my $s = $j;
+    if (at($p, $j) eq "^") { $j++; }
+    if (!is_wordc(at($p, $j)) && at($p, $j) ne ":") { return undef; }
+    my $nm = (at($p, $s) eq "^" ? "^" : "") . read_name($p, $j);
+    $j = $s + length($nm);
+    while (at($p, $j) =~ /^\s/) { $j++; }
+    if (at($p, $j) ne "}") { return undef; }
+    return [$nm, $j + 1];
+}
+
+func lex_at($p, $i, $term) {
+    my $c1 = at($p, $i + 1);
+    if (is_word1($c1) || ($c1 eq ":" && at($p, $i + 2) eq ":")) {
+        my $nm = read_name($p, $i + 1);
+        $p->{"pos"} = $i + 1 + length($nm);
+        return { k => "v", sig => "@", name => $nm, t => "@" . $nm };
+    }
+    if ($c1 eq "{") {
+        my $b = braced_name($p, $i + 1);
+        if ($b) { $p->{"pos"} = $b->[1]; return { k => "v", sig => "@", name => $b->[0], t => "@{" . $b->[0] . "}", br => 1 }; }
+    }
+    if ($c1 eq "{" || $c1 eq "\$") { $p->{"pos"}++; return { k => "cast", t => "@" }; }
+    if ($c1 eq "-" || $c1 eq "+") { $p->{"pos"} += 2; return { k => "v", sig => "@", name => $c1, t => "@" . $c1 }; }
+    fail($p, "a lone @");
+}
+
+func lex_heredoc($p, $i) {
+    my $s = substr($p->{"src"}, $i, 200);
+    my $tag = "";
+    my $q = "\"";
+    my $ind = 0;
+    my $len = 0;
+    if ($s =~ /^<<(~?)([A-Za-z_]\w*)/) { $ind = $1 ne "" ? 1 : 0; $tag = $2; $len = length($&); }
+    elsif ($s =~ /^<<(~?)\s*"([^"\n]*)"/) { $ind = $1 ne "" ? 1 : 0; $tag = $2; $len = length($&); }
+    elsif ($s =~ /^<<(~?)\s*'([^'\n]*)'/) { $ind = $1 ne "" ? 1 : 0; $tag = $2; $q = "'"; $len = length($&); }
+    else { return undef; }
+    $p->{"hdn"}++;
+    my $hd = { k => "hd", id => $p->{"hdn"}, tag => $tag, quote => $q, indent => $ind, t => substr($s, 0, $len) };
+    $p->{"pos"} = $i + $len;
+    push(@{$p->{"pend"}}, $hd);
+    $p->{"hds"}->{$p->{"hdn"}} = $hd;
+    return $hd;
+}
+
+# ---- nodes ----
+
+func node($p, $k, $a, $kids) {
+    return { k => $k, a => $a, b => here($p) - 1, kids => $kids, line => $p->{"toks"}->[$a]->{"line"} };
+}
+
+func is_op($p, $t) { my $x = peek($p, 0); return $x->{"k"} eq "o" && $x->{"t"} eq $t ? 1 : 0; }
+
+func expect($p, $t) {
+    my $x = peek($p, 0);
+    if ($x->{"k"} ne "o" || $x->{"t"} ne $t) { fail($p, "expected " . $t . ", got " . ($x->{"k"} eq "eof" ? "the end of the file" : $x->{"t"})); }
+    return take($p, 0);
+}
+
+# ---- statements ----
+
+func parse_file($p) {
+    my @st;
+    # names of the file's own subs, so that calls without parentheses are known
+    my $src = $p->{"src"};
+    while ($src =~ /(?:^|\n|[;{}])\s*sub\s+([\w:]+)\s*(\([\$\@%&*;\\\[\]+_ ]*\))?/g) {
+        my $nm = $1;
+        $p->{"known"}->{$nm} = 1;
+        if (defined($2) && $2 =~ /^\(\s*&/) { $p->{"protos"}->{$nm} = "&"; }
+        if (defined($2) && $2 =~ /^\(\s*\)/) { $p->{"protos"}->{$nm} = "0"; }
+    }
+    # *name = sub { ... } makes a function too
+    while ($src =~ /\*(\w+)\s*=\s*(?:sub\b|\\&)/g) { $p->{"known"}->{$1} = 1; }
+    while (peek($p, 1)->{"k"} ne "eof") { push(@st, parse_statement($p)); }
+    my $e = take($p, 1);
+    return { k => "file", a => 0, b => here($p) - 1, kids => \@st, line => 1 };
+}
+
+func parse_block($p) {
+    my $a = here($p);
+    expect($p, "{");
+    my @st;
+    while (1) {
+        my $t = peek($p, 1);
+        if ($t->{"k"} eq "eof") { fail($p, "a { without its }"); }
+        if ($t->{"k"} eq "o" && $t->{"t"} eq "}") { last; }
+        push(@st, parse_statement($p));
+    }
+    take($p, 0);
+    return node($p, "block", $a, \@st);
+}
+
+func end_statement($p) {
+    my $t = peek($p, 0);
+    if ($t->{"k"} eq "o" && $t->{"t"} eq ";") { take($p, 0); return; }
+    if ($t->{"k"} eq "o" && $t->{"t"} eq "}") { return; }
+    if ($t->{"k"} eq "eof") { return; }
+    fail($p, "syntax error near " . $t->{"t"});
+}
+
+func next_char_after_word($p, $t) {
+    my $i = $t->{"p0"} + length($t->{"t"});
+    while (at($p, $i) =~ /^\s/) { $i++; }
+    return at($p, $i) . at($p, $i + 1);
+}
+
+func parse_statement($p) {
+    my $a = here($p);
+    my $t = peek($p, 1);
+    if ($t->{"k"} eq "o") {
+        if ($t->{"t"} eq ";") { take($p, 1); return node($p, "empty", $a, []); }
+        if ($t->{"t"} eq "{" && !looks_like_hash($p)) { my $b = parse_block($p); my $c = parse_continue($p); my $n = node($p, "bare", $a, $c ? [$b, $c] : [$b]); $n->{"body"} = $b; return $n; }
+        if ($t->{"t"} eq "...") { take($p, 1); end_statement($p); return node($p, "yada", $a, []); }
+    }
+    if ($t->{"k"} eq "w") {
+        my $w = $t->{"t"};
+        my $nc = next_char_after_word($p, $t);
+        if ($nc ne "=>" && substr($nc, 0, 1) ne ",") {
+            if (substr($nc, 0, 1) eq ":" && $nc ne "::" && $w =~ /^[A-Za-z_]\w*$/ && $w ne "default") {
+                take($p, 1);
+                expect($p, ":");
+                my $s = peek($p, 1)->{"t"} eq "}" ? undef : parse_statement($p);
+                my $n = node($p, "label", $a, $s ? [$s] : []);
+                $n->{"st"} = $s;
+                return $n;
+            }
+            if (($w eq "AUTOLOAD" || $w eq "DESTROY") && substr($nc, 0, 1) eq "{") {
+                my $a2 = here($p);
+                take($p, 1);
+                my $b2 = parse_block($p);
+                my $n2 = node($p, "sub", $a2, [$b2]);
+                $n2->{"name"} = $w;
+                $n2->{"body"} = $b2;
+                return $n2;
+            }
+            if ($w eq "sub" && is_word1($nc) && $nc ne "=>") { return parse_sub($p, 1); }
+            if (($w eq "my" || $w eq "state" || $w eq "our") && substr($p->{"src"}, $t->{"p0"}, 200) =~ /^\w+\s+sub\s+(\w+)/) {
+                # a lexical sub: a variable that holds a function
+                my $nm = $1;
+                take($p, 1);
+                if ($w eq "our") { return parse_sub($p, 1); }
+                $p->{"known"}->{$nm} = 1;
+                $p->{"over"}->{$nm} = 1;
+                $p->{"lex"}->{$nm} = 1;
+                my $e = parse_sub($p, 1);
+                $e->{"k"} = "anons";
+                my $n = node($p, "lexsub", $a, [$e]);
+                $n->{"name"} = $nm;
+                $n->{"e"} = $e;
+                return $n;
+            }
+            if ($w eq "package") { return parse_package($p); }
+            if ($w eq "use" || $w eq "no") { return parse_use($p); }
+            if (($w eq "BEGIN" || $w eq "END" || $w eq "INIT" || $w eq "CHECK" || $w eq "UNITCHECK") && substr($nc, 0, 1) eq "{") {
+                take($p, 1);
+                my $b = parse_block($p);
+                my $n = node($p, "phase", $a, [$b]);
+                $n->{"name"} = $w;
+                $n->{"body"} = $b;
+                return $n;
+            }
+            if (($w eq "if" || $w eq "unless") && substr($nc, 0, 1) eq "(") { return parse_if($p); }
+            if (($w eq "while" || $w eq "until") && substr($nc, 0, 1) eq "(") { return parse_while($p); }
+            if ($w eq "for" || $w eq "foreach") { return parse_for($p); }
+            if ($w eq "format" && substr($p->{"src"}, $t->{"p0"}, 200) =~ /^format(?:\s+[\w:]+)?\s*=[ \t]*\n/) {
+                # everything up to the line with a single dot
+                my $e = index($p->{"src"}, "\n.\n", $t->{"p0"});
+                if ($e < 0) { fail($p, "a format without its closing dot"); }
+                $p->{"line"} += newlines(substr($p->{"src"}, $t->{"p0"}, $e + 2 - $t->{"p0"}));
+                $p->{"pos"} = $e + 2;
+                $p->{"la"} = undef;
+                push(@{$p->{"toks"}}, { k => "fmt", t => "", ws => $t->{"ws"}, line => $t->{"line"} });
+                return node($p, "format", $a, []);
+            }
+            if ((($w eq "given" || $w eq "when") && substr($nc, 0, 1) eq "(") || ($w eq "default" && substr($nc, 0, 1) eq "{")) {
+                take($p, 1);
+                my $x = $w eq "default" ? undef : paren_expr($p);
+                my $b = parse_block($p);
+                my $n = node($p, $w, $a, $x ? [$x, $b] : [$b]);
+                $n->{"e"} = $x;
+                $n->{"body"} = $b;
+                return $n;
+            }
+            if ($w eq "try" && substr($nc, 0, 1) eq "{") { return parse_try($p); }
+        }
+    }
+    my $e = parse_expr($p, 0);
+    my @kids = ($e);
+    my $mod = undef;
+    my $x = peek($p, 0);
+    if ($x->{"k"} eq "w" && ($x->{"t"} eq "if" || $x->{"t"} eq "unless" || $x->{"t"} eq "while" || $x->{"t"} eq "until" || $x->{"t"} eq "for" || $x->{"t"} eq "foreach")) {
+        $mod = { word => $x->{"t"}, tok => here($p) };
+        take($p, 0);
+        $mod->{"e"} = parse_expr($p, 0);
+        push(@kids, $mod->{"e"});
+    }
+    end_statement($p);
+    my $n = node($p, "expr", $a, \@kids);
+    $n->{"e"} = $e;
+    $n->{"mod"} = $mod;
+    return $n;
+}
+
+func parse_continue($p) {
+    my $t = peek($p, 1);
+    if ($t->{"k"} eq "w" && $t->{"t"} eq "continue") { take($p, 1); my $b = parse_block($p); $b->{"cont"} = 1; return $b; }
+    return undef;
+}
+
+func parse_try($p) {
+    # Try::Tiny and "use feature 'try'": try {} catch [($e)] {} [finally {}] [;]
+    my $a = here($p);
+    take($p, 1);
+    my $b = parse_block($p);
+    my @kids = ($b);
+    my $n = { k => "try", body => $b };
+    while (1) {
+        my $t = peek($p, 1);
+        if ($t->{"k"} ne "w" || ($t->{"t"} ne "catch" && $t->{"t"} ne "finally")) { last; }
+        my $w = $t->{"t"};
+        take($p, 1);
+        if (peek($p, 0)->{"t"} eq "(") { take($p, 0); $n->{"vtok"} = here($p); $n->{"var"} = take($p, 1)->{"name"}; expect($p, ")"); }
+        my $h = parse_block($p);
+        $n->{$w} = $h;
+        push(@kids, $h);
+    }
+    if (is_op($p, ";")) { take($p, 0); }
+    my $r = node($p, "try", $a, \@kids);
+    foreach my $k (keys(%{$n})) { $r->{$k} = $n->{$k}; }
+    return $r;
+}
+
+func paren_expr($p) {
+    expect($p, "(");
+    my $e = undef;
+    if (peek($p, 1)->{"t"} ne ")") { $e = parse_expr($p, 0); }
+    expect($p, ")");
+    return $e;
+}
+
+func parse_if($p) {
+    my $a = here($p);
+    my $w = take($p, 1)->{"t"};
+    my @kids;
+    my @arms;
+    my $c = paren_expr($p);
+    my $b = parse_block($p);
+    push(@kids, $c, $b);
+    push(@arms, { word => $w, cond => $c, body => $b });
+    while (1) {
+        my $t = peek($p, 1);
+        if ($t->{"k"} ne "w") { last; }
+        if ($t->{"t"} eq "elsif") {
+            take($p, 1);
+            my $c2 = paren_expr($p);
+            my $b2 = parse_block($p);
+            push(@kids, $c2, $b2);
+            push(@arms, { word => "elsif", cond => $c2, body => $b2 });
+            next;
+        }
+        if ($t->{"t"} eq "else") {
+            take($p, 1);
+            my $b3 = parse_block($p);
+            push(@kids, $b3);
+            push(@arms, { word => "else", cond => undef, body => $b3 });
+        }
+        last;
+    }
+    my $n = node($p, "if", $a, \@kids);
+    $n->{"arms"} = \@arms;
+    return $n;
+}
+
+func parse_while($p) {
+    my $a = here($p);
+    my $w = take($p, 1)->{"t"};
+    my $c = paren_expr($p);
+    my $b = parse_block($p);
+    my $co = parse_continue($p);
+    my @kids;
+    if ($c) { push(@kids, $c); }
+    push(@kids, $b);
+    if ($co) { push(@kids, $co); }
+    my $n = node($p, "while", $a, \@kids);
+    $n->{"word"} = $w;
+    $n->{"cond"} = $c;
+    $n->{"body"} = $b;
+    $n->{"cont"} = $co;
+    return $n;
+}
+
+func parse_for($p) {
+    my $a = here($p);
+    take($p, 1);
+    my @kids;
+    my $n = {};
+    my $t = peek($p, 1);
+    if ($t->{"k"} eq "w" && ($t->{"t"} eq "my" || $t->{"t"} eq "our" || $t->{"t"} eq "state")) {
+        $n->{"decl"} = $t->{"t"};
+        take($p, 1);
+        $t = peek($p, 1);
+        if ($t->{"t"} eq "(") {
+            take($p, 1);
+            my @vs;
+            while (peek($p, 1)->{"t"} ne ")") { my $v = take($p, 1); if ($v->{"k"} eq "v") { push(@vs, $v->{"name"}); } }
+            take($p, 0);
+            $n->{"vars"} = \@vs;
+        }
+    }
+    if (!$n->{"vars"} && $t->{"k"} eq "v") { my $va = here($p); $n->{"var"} = take($p, 1)->{"name"}; my $vn = node($p, "var", $va, []); $vn->{"loopvar"} = $n->{"decl"} ? "my" : "old"; push(@kids, $vn); }
+    expect($p, "(");
+    my $first = undef;
+    if (peek($p, 1)->{"t"} ne ";" && peek($p, 1)->{"t"} ne ")") { $first = parse_expr($p, 0); push(@kids, $first); }
+    my $kind = "foreach";
+    if (is_op($p, ";")) {
+        $kind = "cfor";
+        $p->{"toks"}->[$a]->{"t"} = "for";
+        take($p, 0);
+        $n->{"init"} = $first;
+        if (peek($p, 1)->{"t"} ne ";") { $n->{"cond"} = parse_expr($p, 0); push(@kids, $n->{"cond"}); }
+        expect($p, ";");
+        if (peek($p, 1)->{"t"} ne ")") { $n->{"step"} = parse_expr($p, 0); push(@kids, $n->{"step"}); }
+    } else {
+        $n->{"list"} = $first;
+    }
+    expect($p, ")");
+    $n->{"body"} = parse_block($p);
+    push(@kids, $n->{"body"});
+    my $co = parse_continue($p);
+    if ($co) { push(@kids, $co); $n->{"cont"} = $co; }
+    my $r = node($p, $kind, $a, \@kids);
+    foreach my $k (keys(%{$n})) { $r->{$k} = $n->{$k}; }
+    return $r;
+}
+
+func parse_package($p) {
+    my $a = here($p);
+    take($p, 1);
+    my $nm = take($p, 1)->{"t"};
+    my $t = peek($p, 1);
+    if ($t->{"k"} eq "n") { take($p, 1); }
+    my @kids;
+    my $b = undef;
+    if (is_op($p, "{")) { $b = parse_block($p); push(@kids, $b); } else { end_statement($p); }
+    my $n = node($p, "package", $a, \@kids);
+    $n->{"name"} = $nm;
+    $n->{"body"} = $b;
+    return $n;
+}
+
+func parse_use($p) {
+    my $a = here($p);
+    my $w = take($p, 1)->{"t"};
+    my $t = peek($p, 1);
+    my $mod = "";
+    my $e = undef;
+    if ($t->{"k"} eq "n" || $t->{"t"} =~ /^v\d/) {
+        while (peek($p, 0)->{"t"} ne ";" && peek($p, 0)->{"k"} ne "eof") { take($p, 0); }
+    } else {
+        $mod = take($p, 1)->{"t"};
+        $t = peek($p, 1);
+        if ($t->{"k"} eq "n") { take($p, 1); $t = peek($p, 1); if ($t->{"t"} eq ",") { take($p, 1); $t = peek($p, 1); } }
+        if ($t->{"t"} ne ";" && $t->{"k"} ne "eof" && $t->{"t"} ne "}") { $e = parse_expr($p, 0); }
+    }
+    end_statement($p);
+    my $n = node($p, "use", $a, $e ? [$e] : []);
+    $n->{"word"} = $w;
+    $n->{"mod"} = $mod;
+    $n->{"args"} = $e;
+    if ($p->{"on_use"}) { $p->{"on_use"}->($p, $n); }
+    return $n;
+}
+
+func parse_sub($p, $named) {
+    my $a = here($p);
+    take($p, 1);
+    my $n = {};
+    $p->{"noq"} = 1;
+    if ($named) { $n->{"name"} = take($p, 1)->{"t"}; }
+    $p->{"noq"} = 0;
+    my $t = peek($p, 0);
+    if ($t->{"t"} eq "(") {
+        # a prototype or a signature
+        my $i = $t->{"p0"};
+        my $e = index($p->{"src"}, ")", $i);
+        my $in = substr($p->{"src"}, $i + 1, $e - $i - 1);
+        if ($in =~ /^[\$\@%&*;\\\[\]+_\s]*$/) {
+            $p->{"pos"} = $e + 1;
+            $p->{"la"} = undef;
+            push(@{$p->{"toks"}}, { k => "proto", t => "(" . $in . ")", ws => $t->{"ws"}, line => $t->{"line"} });
+            $n->{"proto"} = $in;
+        } else {
+            take($p, 0);
+            my @sig;
+            while (peek($p, 1)->{"t"} ne ")") {
+                my $v = take($p, 1);
+                if ($v->{"t"} eq ",") { next; }
+                my $s = { sig => $v->{"sig"}, name => $v->{"name"} };
+                my $x = peek($p, 0);
+                if ($x->{"t"} eq "=" || $x->{"t"} eq "//=" || $x->{"t"} eq "||=") { take($p, 0); $s->{"op"} = $x->{"t"}; $s->{"def"} = parse_expr($p, 7); }
+                push(@sig, $s);
+            }
+            take($p, 0);
+            $n->{"sig"} = \@sig;
+        }
+    }
+    while (is_op($p, ":")) { take($p, 0); take($p, 1); $n->{"attr"} = 1; }
+    if ($named && is_op($p, ";")) { take($p, 0); my $d = node($p, "fwd", $a, []); $d->{"name"} = $n->{"name"}; return $d; }
+    $n->{"body"} = parse_block($p);
+    my @kids;
+    if ($n->{"sig"}) { foreach my $s (@{$n->{"sig"}}) { if ($s->{"def"}) { push(@kids, $s->{"def"}); } } }
+    push(@kids, $n->{"body"});
+    my $r = node($p, $named ? "sub" : "anons", $a, \@kids);
+    foreach my $k (keys(%{$n})) { $r->{$k} = $n->{$k}; }
+    return $r;
+}
+
+# At a "{" where either a block or a hash may stand: is it a hash?
+func looks_like_hash($p) {
+    my $la = peek($p, 1);
+    my $i = $la->{"p0"} + 1;
+    while (at($p, $i) =~ /^\s/) { $i++; }
+    my $ch = at($p, $i);
+    if ($ch eq "}") {
+        # {} is a hash when it ends the statement as a value
+        $i++;
+        while (at($p, $i) =~ /^[ \t]/) { $i++; }
+        return index(",);", at($p, $i)) >= 0 && at($p, $i) ne "" ? 1 : 0;
+    }
+    my $j = $i;
+    if (is_word1($ch) || $ch eq "-") { $j++; while (is_wordc(at($p, $j))) { $j++; } }
+    elsif ($ch eq "\"" || $ch eq "'") {
+        $j++;
+        while ($j < $p->{"n"} && at($p, $j) ne $ch) { if (at($p, $j) eq "\\") { $j++; } $j++; }
+        $j++;
+    }
+    elsif ($ch eq "\$" && is_word1(at($p, $i + 1))) { $j++; while (is_wordc(at($p, $j))) { $j++; } }
+    elsif ($ch eq "%") {
+        # { %$x, ... } and { %h }
+        my $e = $i;
+        while ($e < $p->{"n"} && index(",;}=", at($p, $e)) < 0) { $e++; }
+        return at($p, $e) eq "," || at($p, $e) eq "}" ? 1 : 0;
+    }
+    else { return 0; }
+    while (at($p, $j) =~ /^\s/) { $j++; }
+    if (at($p, $j) eq "=" && at($p, $j + 1) eq ">") { return 1; }
+    if (at($p, $j) eq "," && ($ch eq "\"" || $ch eq "'" || $ch eq "\$")) { return 1; }
+    return 0;
+}
+
+# ---- expressions ----
+
+func op_prec($p) {
+    my $t = peek($p, 0);
+    if ($t->{"k"} eq "o" && $ASSIGN{$t->{"t"}}) { return 7; }
+    if ($t->{"k"} ne "o" && $t->{"k"} ne "w") { return -1; }
+    return $BINOP{$t->{"t"}} // -1;
+}
+
+func parse_expr($p, $min) {
+    my $a = here($p);
+    my $l;
+    my $t = peek($p, 1);
+    if ($t->{"k"} eq "w" && $t->{"t"} eq "not" && next_char_after_word($p, $t) ne "=>") {
+        take($p, 1);
+        my $e = parse_expr($p, 5);
+        $l = node($p, "un", $a, [$e]);
+        $l->{"op"} = "not";
+        $l->{"e"} = $e;
+    } else {
+        $l = parse_unary($p);
+    }
+    while (1) {
+        my $pr = op_prec($p);
+        if ($pr < 0 || $pr < $min) { last; }
+        my $op = peek($p, 0)->{"t"};
+        if ($pr == 6) {
+            # a list; a trailing comma is allowed
+            my @items = ($l);
+            while (1) {
+                my $c = peek($p, 0);
+                if ($c->{"k"} ne "o" || ($c->{"t"} ne "," && $c->{"t"} ne "=>")) { last; }
+                my $ct = take($p, 0);
+                my $n = peek($p, 1);
+                if (ends_term($n)) { last; }
+                if ($n->{"t"} eq "," || $n->{"t"} eq "=>") { $ct->{"t"} = ""; next; }
+                push(@items, parse_expr($p, 7));
+            }
+            $l = node($p, "list", $a, \@items);
+            next;
+        }
+        take($p, 0);
+        if ($op eq "?") {
+            my $x = parse_expr($p, 7);
+            expect($p, ":");
+            my $y = parse_expr($p, 8);
+            my $c = $l;
+            $l = node($p, "tern", $a, [$c, $x, $y]);
+            $l->{"c"} = $c;
+            $l->{"x"} = $x;
+            $l->{"y"} = $y;
+            next;
+        }
+        my $r = parse_expr($p, $pr == 7 ? 7 : $pr + 1);
+        my $lhs = $l;
+        $l = node($p, $pr == 7 ? "asg" : "bin", $a, [$lhs, $r]);
+        $l->{"op"} = $op;
+        $l->{"l"} = $lhs;
+        $l->{"r"} = $r;
+    }
+    return $l;
+}
+
+func ends_term($t) {
+    if ($t->{"k"} eq "eof") { return 1; }
+    if ($t->{"k"} eq "o") { my $x = $t->{"t"}; return $x eq ")" || $x eq "]" || $x eq "}" || $x eq ";" || $x eq ":" ? 1 : 0; }
+    if ($t->{"k"} eq "w") { my $x = $t->{"t"}; return $OPWORD{$x} && $x ne "x" && !$t->{"fat"} ? 1 : 0; }
+    return 0;
+}
+
+func parse_unary($p) {
+    my $a = here($p);
+    my $t = peek($p, 1);
+    if ($t->{"k"} eq "o") {
+        my $o = $t->{"t"};
+        if ($o eq "!" || $o eq "~" || $o eq "\\" || $o eq "-" || $o eq "+") {
+            take($p, 1);
+            my $e;
+            if ($o eq "-" && peek($p, 1)->{"k"} eq "w" && !$p->{"known"}->{peek($p, 1)->{"t"}} && !is_builtin(peek($p, 1)->{"t"}) && next_char_after_word($p, peek($p, 1)) !~ /^[(]/) {
+                my $wa = here($p);
+                take($p, 1);
+                $e = node($p, "bw", $wa, []);
+                $e->{"name"} = $p->{"toks"}->[$wa]->{"t"};
+            } else {
+                $e = parse_unary($p);
+            }
+            my $n = node($p, "un", $a, [$e]);
+            $n->{"op"} = $o;
+            $n->{"e"} = $e;
+            return $n;
+        }
+        if ($o eq "++" || $o eq "--") {
+            take($p, 1);
+            my $e = parse_unary($p);
+            my $n = node($p, "un", $a, [$e]);
+            $n->{"op"} = $o;
+            $n->{"e"} = $e;
+            return $n;
+        }
+    }
+    my $e = parse_postfix($p);
+    my $x = peek($p, 0);
+    if ($x->{"k"} eq "o" && ($x->{"t"} eq "++" || $x->{"t"} eq "--")) {
+        take($p, 0);
+        my $n = node($p, "post", $a, [$e]);
+        $n->{"op"} = $x->{"t"};
+        $n->{"e"} = $e;
+        $e = $n;
+        $x = peek($p, 0);
+    }
+    if ($x->{"k"} eq "o" && $x->{"t"} eq "**") {
+        take($p, 0);
+        my $r = parse_unary($p);
+        my $n = node($p, "bin", $a, [$e, $r]);
+        $n->{"op"} = "**";
+        $n->{"l"} = $e;
+        $n->{"r"} = $r;
+        return $n;
+    }
+    return $e;
+}
+
+# the key in { }: a bare word is a string
+func parse_key($p) {
+    expect($p, "{");
+    my $i = $p->{"pos"};
+    while (at($p, $i) =~ /^\s/) { $i++; }
+    my $j = $i;
+    if (at($p, $j) eq "-") { $j++; }
+    if (is_word1(at($p, $j))) {
+        while (is_wordc(at($p, $j))) { $j++; }
+        my $e = $j;
+        while (at($p, $e) =~ /^\s/) { $e++; }
+        if (at($p, $e) eq "}") {
+            my $ws = substr($p->{"src"}, $p->{"pos"}, $i - $p->{"pos"});
+            my $a = here($p);
+            my $w = substr($p->{"src"}, $i, $j - $i);
+            push(@{$p->{"toks"}}, { k => "bk", t => $w, ws => $ws, line => $p->{"line"} });
+            $p->{"pos"} = $j;
+            my $n = node($p, "bkey", $a, []);
+            $n->{"name"} = $w;
+            expect($p, "}");
+            return $n;
+        }
+    }
+    my $e = parse_expr($p, 0);
+    expect($p, "}");
+    return $e;
+}
+
+func sub_node($p, $k, $a, $base, $sub, $arrow) {
+    my $n = node($p, $k, $a, $sub ? [$base, $sub] : [$base]);
+    $n->{"base"} = $base;
+    $n->{"sub"} = $sub;
+    $n->{"arrow"} = $arrow;
+    return $n;
+}
+
+func parse_call_args($p) {
+    # "(" ... ")": the node of what is inside, or undef
+    expect($p, "(");
+    my $e = undef;
+    if (peek($p, 1)->{"t"} ne ")") { $e = parse_expr($p, 0); }
+    expect($p, ")");
+    return $e;
+}
+
+func parse_postfix($p) {
+    my $a = here($p);
+    my $e = parse_primary($p);
+    my $deref = 0;      # subscripts may follow each other without an arrow
+    if (($e->{"k"} eq "var" || $e->{"k"} eq "cast") && $e->{"sig"} eq "*" && is_op($p, "{")) {
+        my $s = parse_key($p);
+        $e = sub_node($p, "globslot", $a, $e, $s, 0);
+    }
+    while (1) {
+        my $t = peek($p, 0);
+        if ($t->{"k"} ne "o") { last; }
+        my $o = $t->{"t"};
+        if ($o eq "->") {
+            take($p, 0);
+            my $si = $p->{"pos"};
+            while (at($p, $si) =~ /^\s/) { $si++; }
+            my $sc = at($p, $si);
+            my $s1 = at($p, $si + 1);
+            my $x;
+            if ($sc eq "@" || $sc eq "%" || ($sc eq "\$" && ($s1 eq "*" || $s1 eq "#"))) {
+                $x = { t => "", k => "o", ws => skip_ws($p), p0 => $si, line => $p->{"line"} };
+            } else {
+                $p->{"noq"} = 1;
+                $x = peek($p, 1);
+                $p->{"noq"} = 0;
+            }
+            if ($x->{"t"} eq "[") { take($p, 1); my $s = parse_expr($p, 0); expect($p, "]"); $e = sub_node($p, "idx", $a, $e, $s, 1); $deref = 1; next; }
+            if ($x->{"t"} eq "{") { my $s = parse_key($p); $e = sub_node($p, "key", $a, $e, $s, 1); $deref = 1; next; }
+            if ($x->{"t"} eq "(") { my $s = parse_call_args($p); $e = sub_node($p, "dyn", $a, $e, $s, 1); $deref = 1; next; }
+            if (at($p, $x->{"p0"}) eq "@" || at($p, $x->{"p0"}) eq "%" || (at($p, $x->{"p0"}) eq "\$" && (at($p, $x->{"p0"} + 1) eq "*" || at($p, $x->{"p0"} + 1) eq "#"))) {
+                # ->@* ->%* ->$* ->$#* ->@[..] ->@{..}
+                my $i = $x->{"p0"};
+                my $s = at($p, $i);
+                my $c1 = at($p, $i + 1);
+                my $len = $c1 eq "#" ? 3 : 2;
+                if ($c1 eq "[" || $c1 eq "{") { $len = 1; }
+                $p->{"la"} = undef;
+                $p->{"pos"} = $i + $len;
+                push(@{$p->{"toks"}}, { k => "o", t => substr($p->{"src"}, $i, $len), ws => $x->{"ws"}, line => $x->{"line"} });
+                if ($len == 1) {
+                    my $in;
+                    if ($c1 eq "[") { take($p, 1); $in = parse_expr($p, 0); expect($p, "]"); } else { $in = parse_key($p); }
+                    $e = sub_node($p, "pslice", $a, $e, $in, 1);
+                    $e->{"br"} = $c1;
+                } else {
+                    $e = sub_node($p, "pderef", $a, $e, undef, 1);
+                }
+                $e->{"sig"} = $c1 eq "#" ? "\$#" : $s;
+                next;
+            }
+            $p->{"noq"} = 1;
+            my $m = take($p, 1);
+            $p->{"noq"} = 0;
+            if ($m->{"k"} ne "w" && $m->{"k"} ne "v" && $m->{"k"} ne "cast") { fail($p, "unexpected " . $m->{"t"} . " after ->"); }
+            my $ma = here($p) - 1;
+            my $args = undef;
+            my $paren = 0;
+            my $de = undef;
+            if ($m->{"k"} eq "cast") { fail($p, "a method name made by a dereference is not supported"); }
+            if (is_op($p, "(")) { $args = parse_call_args($p); $paren = 1; }
+            my @kids = ($e);
+            if ($args) { push(@kids, $args); }
+            my $n = node($p, "meth", $a, \@kids);
+            $n->{"inv"} = $e;
+            $n->{"mtok"} = $ma;
+            $n->{"name"} = $m->{"k"} eq "w" ? $m->{"t"} : "";
+            $n->{"args"} = $args;
+            $n->{"paren"} = $paren;
+            $e = $n;
+            $deref = $paren;
+            next;
+        }
+        my $kd = $e->{"k"};
+        if ($t->{"ws"} eq "" || $deref) {
+            my $can = $deref || (($kd eq "var" || $kd eq "cast") && $e->{"sig"} eq "\$");
+            if ($can && $o eq "[") { take($p, 0); my $s = parse_expr($p, 0); expect($p, "]"); $e = sub_node($p, "idx", $a, $e, $s, 0); $deref = 1; next; }
+            if ($can && $o eq "{") { my $s = parse_key($p); $e = sub_node($p, "key", $a, $e, $s, 0); $deref = 1; next; }
+            if ($deref && $o eq "(" && $kd ne "meth") { my $s = parse_call_args($p); $e = sub_node($p, "dyn", $a, $e, $s, 0); next; }
+            if (!$deref && ($kd eq "var" || $kd eq "cast") && ($e->{"sig"} eq "@" || $e->{"sig"} eq "%") && ($o eq "[" || $o eq "{")) {
+                my $s;
+                if ($o eq "[") { take($p, 0); $s = peek($p, 1)->{"t"} eq "]" ? undef : parse_expr($p, 0); expect($p, "]"); } else { $s = parse_key($p); }
+                $e = sub_node($p, "slice", $a, $e, $s, 0);
+                $e->{"br"} = $o;
+                $e->{"sig"} = $e->{"base"}->{"sig"};
+                last;
+            }
+        }
+        last;
+    }
+    return $e;
+}
+
+func is_builtin($w) { return $UNARY{$w} || $LISTOP{$w} || $NULLARY{$w} || $w eq "do" || $w eq "eval" || $w eq "sub" || $w eq "my" || $w eq "our" ? 1 : 0; }
+
+func parse_primary($p) {
+    my $a = here($p);
+    my $t = peek($p, 1);
+    my $k = $t->{"k"};
+    if ($k eq "v") {
+        take($p, 1);
+        my $n = node($p, "var", $a, []);
+        $n->{"sig"} = $t->{"sig"};
+        $n->{"name"} = $t->{"name"};
+        if ($t->{"sig"} eq "&") {
+            $n->{"k"} = "amp";
+            if (is_op($p, "(")) {
+                my $args = parse_call_args($p);
+                $n = node($p, "amp", $a, $args ? [$args] : []);
+                $n->{"name"} = $t->{"name"};
+                $n->{"args"} = $args;
+                $n->{"paren"} = 1;
+            }
+        }
+        return $n;
+    }
+    if ($k eq "cast") {
+        take($p, 1);
+        my $e;
+        my $br = 0;
+        if (peek($p, 1)->{"t"} eq "{") {
+            $e = parse_block($p);
+            $br = 1;
+            my $st = $e->{"kids"};
+            if (scalar(@{$st}) == 1 && $st->[0]->{"k"} eq "expr" && !$st->[0]->{"mod"}) { $e = $st->[0]->{"e"}; }
+        } else {
+            $e = parse_primary($p);
+        }
+        my $n = node($p, "cast", $a, [$e]);
+        $n->{"sig"} = $t->{"t"};
+        $n->{"e"} = $e;
+        $n->{"br"} = $br;
+        if ($t->{"t"} eq "&") {
+            $n->{"k"} = "ampc";
+            if (is_op($p, "(")) {
+                my $args = parse_call_args($p);
+                my @kk = ($e);
+                if ($args) { push(@kk, $args); }
+                $n = node($p, "ampc", $a, \@kk);
+                $n->{"e"} = $e;
+                $n->{"args"} = $args;
+                $n->{"paren"} = 1;
+            }
+        }
+        return $n;
+    }
+    if ($k eq "n") { take($p, 1); return node($p, "num", $a, []); }
+    if ($k eq "q") {
+        take($p, 1);
+        my $n = node($p, $t->{"op"} eq "m" ? "match" : $t->{"op"} eq "s" ? "subst" : $t->{"op"} eq "tr" || $t->{"op"} eq "y" ? "tr" : $t->{"op"} eq "qw" ? "qw" : $t->{"op"} eq "qr" ? "qr" : $t->{"op"} eq "qx" ? "qx" : "str", $a, []);
+        $n->{"tok"} = $t;
+        if ($t->{"op"} eq "qw") { return maybe_slice($p, $n, $a); }
+        return $n;
+    }
+    if ($k eq "hd") { take($p, 1); my $n = node($p, "hd", $a, []); $n->{"tok"} = $t; return $n; }
+    if ($k eq "rl") {
+        take($p, 1);
+        my $n = node($p, "rl", $a, []);
+        $n->{"in"} = $t->{"in"};
+        return $n;
+    }
+    if ($k eq "ft") {
+        take($p, 1);
+        my $x = peek($p, 1);
+        my $e = ends_term($x) || $x->{"k"} eq "o" && index("&|?=,", substr($x->{"t"}, 0, 1)) >= 0 ? undef : parse_unary($p);
+        my $n = node($p, "ft", $a, $e ? [$e] : []);
+        $n->{"op"} = substr($t->{"t"}, 1, 1);
+        $n->{"e"} = $e;
+        return $n;
+    }
+    if ($k eq "o") {
+        if ($t->{"t"} eq "(") {
+            take($p, 1);
+            my $e = undef;
+            if (peek($p, 1)->{"t"} ne ")") { $e = parse_expr($p, 0); }
+            expect($p, ")");
+            my $n = node($p, "paren", $a, $e ? [$e] : []);
+            $n->{"e"} = $e;
+            return maybe_slice($p, $n, $a);
+        }
+        if ($t->{"t"} eq "[") {
+            take($p, 1);
+            my $e = undef;
+            if (peek($p, 1)->{"t"} ne "]") { $e = parse_expr($p, 0); }
+            expect($p, "]");
+            my $n = node($p, "anona", $a, $e ? [$e] : []);
+            $n->{"e"} = $e;
+            return $n;
+        }
+        if ($t->{"t"} eq "{") { return parse_anon_hash($p); }
+        fail($p, "syntax error near " . $t->{"t"});
+    }
+    if ($k eq "w" && $p->{"protos"}->{$t->{"t"}} && $p->{"protos"}->{$t->{"t"}} eq "&" && $t->{"t"} eq "try") { take($p, 1); return parse_user_call($p, $a, "try"); }
+    if ($k ne "w") { fail($p, "syntax error near " . ($k eq "eof" ? "the end of the file" : $t->{"t"})); }
+    return parse_word($p, $a, $t);
+}
+
+func parse_anon_hash($p) {
+    my $a = here($p);
+    expect($p, "{");
+    my $e = undef;
+    if (peek($p, 1)->{"t"} ne "}") { $e = parse_expr($p, 0); }
+    expect($p, "}");
+    my $n = node($p, "anonh", $a, $e ? [$e] : []);
+    $n->{"e"} = $e;
+    return $n;
+}
+
+func maybe_slice($p, $n, $a) {
+    if (!is_op($p, "[")) { return $n; }
+    take($p, 0);
+    my $s = parse_expr($p, 0);
+    expect($p, "]");
+    return sub_node($p, "lslice", $a, $n, $s, 0);
+}
+
+# Can the next token start an operand (of an operator without parentheses)?
+func starts_term($p) {
+    my $t = peek($p, 1);
+    if (ends_term($t)) { return 0; }
+    if ($t->{"k"} eq "w" && $t->{"t"} eq "x") { return 0; }
+    if ($t->{"k"} eq "o") {
+        my $x = $t->{"t"};
+        return $x eq "(" || $x eq "[" || $x eq "{" || $x eq "\\" || $x eq "-" || $x eq "+" || $x eq "!" || $x eq "~" || $x eq "++" || $x eq "--" ? 1 : 0;
+    }
+    return 1;
+}
+
+func bare($p, $a, $name) {
+    my $n = node($p, "bw", $a, []);
+    $n->{"name"} = $name;
+    return $n;
+}
+
+func call_node($p, $a, $name, $args, $paren) {
+    my $n = node($p, "call", $a, $args ? [$args] : []);
+    $n->{"name"} = $name;
+    $n->{"args"} = $args;
+    $n->{"paren"} = $paren;
+    return $n;
+}
+
+func parse_word($p, $a, $t) {
+    my $w = $t->{"t"};
+    my $nc = next_char_after_word($p, $t);
+    if ($nc eq "=>") { take($p, 1); return bare($p, $a, $w); }
+    if ($w eq "my" || $w eq "our" || $w eq "local" || $w eq "state") { return parse_decl($p, $a, $w); }
+    if ($w eq "sub") { return parse_sub($p, 0); }
+    if ($w eq "do") {
+        take($p, 1);
+        if (is_op($p, "{")) { my $b = parse_block($p); my $n = node($p, "dob", $a, [$b]); $n->{"body"} = $b; return $n; }
+        my $e = parse_unary($p);
+        my $n = node($p, "dofile", $a, [$e]);
+        $n->{"e"} = $e;
+        return $n;
+    }
+    if ($w eq "eval") {
+        take($p, 1);
+        if (peek($p, 1)->{"t"} eq "{") { my $b = parse_block($p); my $n = node($p, "evalb", $a, [$b]); $n->{"body"} = $b; return $n; }
+        my $e = starts_term($p) ? parse_unary($p) : undef;
+        my $n = node($p, "evals", $a, $e ? [$e] : []);
+        $n->{"e"} = $e;
+        return $n;
+    }
+    if ($nc =~ /^->/ && !$UNARY{$w} && !$p->{"known"}->{$w} && $w ne "return") { take($p, 1); my $n = bare($p, $a, $w); $n->{"cls"} = 1; return $n; }
+    take($p, 1);
+    if ($w eq "return" || $w eq "last" || $w eq "next" || $w eq "redo" || $w eq "goto") {
+        my $e = undef;
+        if ($w eq "return") { if (starts_term($p)) { $e = parse_expr($p, 6); } }
+        elsif (peek($p, 1)->{"k"} eq "w" && !ends_term(peek($p, 1))) { $e = undef; my $la = here($p); take($p, 1); my $n = node($p, "jump", $a, []); $n->{"word"} = $w; $n->{"label"} = $p->{"toks"}->[$la]->{"t"}; return $n; }
+        elsif ($w eq "goto") { $e = parse_unary($p); }
+        my $n = node($p, $w eq "return" ? "return" : "jump", $a, $e ? [$e] : []);
+        $n->{"word"} = $w;
+        $n->{"e"} = $e;
+        return $n;
+    }
+    if ($p->{"known"}->{$w} && ($p->{"over"}->{$w} || !is_builtin($w))) { return parse_user_call($p, $a, $w); }
+    if ($w eq "map" || $w eq "grep" || $w eq "sort") { return parse_mapsort($p, $a, $w); }
+    if ($w eq "print" || $w eq "say" || $w eq "printf") { return parse_print($p, $a, $w); }
+    if ($NULLARY{$w}) {
+        my $par = 0;
+        if (is_op($p, "(") && $w !~ /^__/) { take($p, 0); expect($p, ")"); $par = 1; }
+        return call_node($p, $a, $w, undef, $par);
+    }
+    if ($UNARY{$w}) {
+        if (is_op($p, "(")) { my $e = parse_call_args($p); return call_node($p, $a, $w, $e, 1); }
+        if ($w eq "shift" || $w eq "pop") { my $c = at($p, peek($p, 0)->{"p0"}); if ($c ne "@" && $c ne "\$") { return call_node($p, $a, $w, undef, 0); } }
+        if ($w eq "require") { my $r = peek($p, 1); if ($r->{"k"} eq "w") { take($p, 1); my $n = call_node($p, $a, $w, undef, 0); $n->{"module"} = $r->{"t"}; return $n; } }
+        if ($w ne "split" && substr($p->{"src"}, peek($p, 0)->{"p0"}, 2) eq "//") { return call_node($p, $a, $w, undef, 0); }
+        if (!starts_term($p) || (peek($p, 1)->{"k"} eq "rl" && ($w eq "shift" || $w eq "pop" || $w eq "caller"))) { return call_node($p, $a, $w, undef, 0); }
+        my $e = parse_expr($p, 16);
+        return call_node($p, $a, $w, $e, 0);
+    }
+    if ($LISTOP{$w}) {
+        if (is_op($p, "(")) { my $e = parse_call_args($p); return call_node($p, $a, $w, $e, 1); }
+        if (!starts_term($p)) { return call_node($p, $a, $w, undef, 0); }
+        my $e = parse_expr($p, 6);
+        return call_node($p, $a, $w, $e, 0);
+    }
+    return parse_user_call($p, $a, $w);
+}
+
+func parse_user_call($p, $a, $w) {
+    my $x = peek($p, 0);
+    if ($x->{"t"} eq "(" && $x->{"k"} eq "o") {
+        if ($w eq "qw") { fail($p, "qw"); }
+        my $e = parse_call_args($p);
+        return call_node($p, $a, $w, $e, 1);
+    }
+    if (($p->{"protos"}->{$w} // "") eq "0") { return call_node($p, $a, $w, undef, 0); }
+    if (($p->{"protos"}->{$w} // "") eq "&" && peek($p, 1)->{"t"} eq "{") {
+        # name { block } LIST
+        my $b = parse_block($p);
+        my $e = undef;
+        if (is_op($p, ",")) { take($p, 0); }
+        if (starts_term($p)) { $e = parse_expr($p, 6); }
+        my $n = node($p, "call", $a, $e ? [$b, $e] : [$b]);
+        $n->{"name"} = $w;
+        $n->{"args"} = $e;
+        $n->{"block"} = $b;
+        $n->{"paren"} = 0;
+        return $n;
+    }
+    if ($p->{"known"}->{$w} && !($w eq "new" && $x->{"k"} eq "w" && $x->{"t"} =~ /^[A-Z]/)) {
+        if ($x->{"t"} eq "=>" || $x->{"t"} eq "," || $x->{"t"} eq "=" || !starts_term($p)) { return call_node($p, $a, $w, undef, 0); }
+        my $nx = peek($p, 1);
+        # "name / 2", "name - 1", "name < 3": an operator when a space follows it
+        my $nch = at($p, $nx->{"p0"});
+        if (index("-+/<%&*.?", $nch) >= 0 && at($p, $nx->{"p0"} + 1) =~ /^[\s=]/) { return call_node($p, $a, $w, undef, 0); }
+        my $e = parse_expr($p, 6);
+        return call_node($p, $a, $w, $e, 0);
+    }
+    # new Foo(ARGS)
+    my $y = peek($p, 1);
+    if ($y->{"k"} eq "w" && $y->{"t"} =~ /^[A-Z]/ && ($w eq "new" || $y->{"t"} =~ /\w::\w/)) {
+        my $ca = here($p);
+        take($p, 1);
+        my $args = undef;
+        if (is_op($p, "(")) { $args = parse_call_args($p); }
+        my $n = node($p, "indirect", $a, $args ? [$args] : []);
+        $n->{"name"} = $w;
+        $n->{"class"} = $y->{"t"};
+        $n->{"args"} = $args;
+        return $n;
+    }
+    my $yk = $y->{"k"};
+    if ($yk eq "q" || $yk eq "n" || $yk eq "hd" || ($yk eq "v" && $y->{"sig"} ne "&" && $y->{"sig"} ne "%") || ($yk eq "cast" && $y->{"t"} ne "&" && $y->{"t"} ne "%" && $y->{"t"} ne "*")
+        || ($yk eq "w" && !ends_term($y) && $y->{"t"} ne "x" && $w =~ /^[a-z]|::/)) {
+        my $e = parse_expr($p, 6);
+        return call_node($p, $a, $w, $e, 0);
+    }
+    return bare($p, $a, $w);
+}
+
+func parse_mapsort($p, $a, $w) {
+    my $par = 0;
+    if (is_op($p, "(")) { take($p, 0); $par = 1; }
+    my $n = {};
+    my @kids;
+    my $t = peek($p, 1);
+    if ($t->{"t"} eq "{" && $t->{"k"} eq "o" && ($w eq "sort" || !brace_then_comma($p))) {
+        $n->{"block"} = parse_block($p);
+        push(@kids, $n->{"block"});
+        if (is_op($p, ",")) { take($p, 0); }
+    } elsif ($w eq "sort") {
+        # sort NAME LIST, sort $code LIST
+        my $i = $t->{"p0"} + length($t->{"t"});
+        while (at($p, $i) =~ /^\s/) { $i++; }
+        my $c = at($p, $i);
+        if ($t->{"k"} eq "w" && !is_builtin($t->{"t"}) && ($c ne "(" || (($p->{"known"}->{$t->{"t"}} || $t->{"t"} =~ /::/) && at($p, $t->{"p0"} + length($t->{"t"})) eq " ")) && $c ne "," && $c ne ";" && $c ne ")" && at($p, $i) ne "-") { $n->{"cmpname"} = $t->{"t"}; take($p, 1); }
+        elsif ($t->{"k"} eq "v" && $t->{"sig"} eq "\$" && ($c eq "@" || $c eq "(" || $c eq "\$" || $c =~ /^[0-9"']/ || (is_word1($c) && !$OPWORD{read_word($p, $i)}))) { $n->{"cmpvar"} = $t->{"name"}; take($p, 1); }
+    }
+    my $e = undef;
+    if (!($par && is_op($p, ")")) && starts_term($p)) { $e = parse_expr($p, 6); }
+    if ($par) { expect($p, ")"); }
+    if ($e) { push(@kids, $e); }
+    my $r = node($p, $w eq "sort" ? "sort" : "mapg", $a, \@kids);
+    foreach my $k (keys(%{$n})) { $r->{$k} = $n->{$k}; }
+    $r->{"word"} = $w;
+    $r->{"args"} = $e;
+    $r->{"paren"} = $par;
+    return $r;
+}
+
+# "{ ... } ," at a map or grep: the braces are a hash, not a block
+func brace_then_comma($p) {
+    my $save = $p->{"la"};
+    my $i = $save->{"p0"};
+    my $depth = 0;
+    while ($i < $p->{"n"}) {
+        my $ch = at($p, $i);
+        if ($ch eq "\\") { $i += 2; next; }
+        if ($ch eq "\"" || $ch eq "'") {
+            my $j = $i + 1;
+            while ($j < $p->{"n"} && at($p, $j) ne $ch) { if (at($p, $j) eq "\\") { $j++; } $j++; }
+            $i = $j + 1;
+            next;
+        }
+        if ($ch eq "{") { $depth++; }
+        if ($ch eq "}") { $depth--; if ($depth == 0) { $i++; while (at($p, $i) =~ /^\s/) { $i++; } return at($p, $i) eq "," ? 1 : 0; } }
+        $i++;
+    }
+    return 0;
+}
+
+func parse_print($p, $a, $w) {
+    my $par = 0;
+    if (is_op($p, "(")) { take($p, 0); $par = 1; }
+    my $n = { word => $w, paren => $par };
+    my @kids;
+    my $t = peek($p, 1);
+    if ($t->{"k"} eq "o" && $t->{"t"} eq "{" && !looks_like_hash($p)) {
+        $n->{"hblock"} = parse_block($p);
+        push(@kids, $n->{"hblock"});
+    } elsif ($t->{"k"} eq "w" && $t->{"t"} =~ /^[A-Z][A-Z0-9_]*$/ && !$p->{"known"}->{$t->{"t"}} && next_char_after_word($p, $t) !~ /^(?:,|=>|->|\(|\.|::)/) {
+        $n->{"hword"} = $t->{"t"};
+        $n->{"htok"} = here($p);
+        take($p, 1);
+    } elsif ($t->{"k"} eq "v" && $t->{"sig"} eq "\$" && !$t->{"br"}) {
+        my $i = $t->{"p0"} + length($t->{"t"});
+        my $s = $i;
+        while (at($p, $i) =~ /^\s/) { $i++; }
+        my $c = at($p, $i);
+        my $w2 = is_word1($c) ? read_word($p, $i) : "";
+        if ($i > $s && ($c eq "\$" || $c eq "\"" || $c eq "'" || $c eq "@" || $c eq "(" || ($w2 ne "" && !$OPWORD{$w2}) || $c =~ /^[0-9]/ || ($c eq "<" && at($p, $i + 1) eq "<" && at($p, $i + 2) =~ /^["'A-Z~]/))) {
+            $n->{"hvar"} = $t->{"name"};
+            $n->{"htok"} = here($p);
+            my $va = here($p);
+            take($p, 1);
+            my $vn = node($p, "var", $va, []);
+            $vn->{"sig"} = "\$";
+            $vn->{"name"} = $t->{"name"};
+            $n->{"hnode"} = $vn;
+            push(@kids, $vn);
+        }
+    }
+    my $e = undef;
+    if (!($par && is_op($p, ")")) && starts_term($p)) { $e = parse_expr($p, 6); push(@kids, $e); }
+    if ($par) { expect($p, ")"); }
+    my $r = node($p, "print", $a, \@kids);
+    foreach my $k (keys(%{$n})) { $r->{$k} = $n->{$k}; }
+    $r->{"args"} = $e;
+    return $r;
+}
+
+func parse_decl($p, $a, $w) {
+    take($p, 1);
+    my $e;
+    my $t = peek($p, 1);
+    my $cls = "";
+    if ($w ne "local" && $t->{"k"} eq "w") { $cls = $t->{"t"}; take($p, 1); $t = peek($p, 1); }
+    if ($w eq "local") { $e = parse_postfix($p); }
+    elsif ($t->{"t"} eq "(") { $e = parse_primary($p); }
+    elsif ($cls eq "sub") { fail($p, "a lexical sub (" . $w . " sub) is not supported; make it a named sub"); }
+    else { my $va = here($p); $e = parse_primary_var($p, $va); }
+    if ($w ne "local" && is_op($p, ":") && peek($p, 0)->{"ws"} . at($p, $p->{"pos"}) =~ /^ ?[a-z]/ && $e->{"k"} eq "var" && $p->{"src"} =~ /:\s*shared\b/) { take($p, 0); take($p, 1); }
+    my $n = node($p, $w eq "local" ? "local" : "my", $a, [$e]);
+    $n->{"word"} = $w;
+    $n->{"e"} = $e;
+    return $n;
+}
+
+func parse_primary_var($p, $a) {
+    my $t = take($p, 1);
+    if ($t->{"k"} ne "v") { fail($p, "expected a variable, got " . $t->{"t"}); }
+    my $n = node($p, "var", $a, []);
+    $n->{"sig"} = $t->{"sig"};
+    $n->{"name"} = $t->{"name"};
+    return $n;
+}

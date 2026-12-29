@@ -1,0 +1,164 @@
+# P2S::Interp - takes interpolating strings and patterns apart.
+#
+# split_text($p, $body, $mode, $delim, $line) gives a list of parts:
+#   { t => TEXT }            text, with its escapes as written
+#   { n => NODE, src => S }  an interpolated expression, parsed
+# $mode is "str" for strings and "re" for patterns (where "$" can be an anchor
+# and a brace a quantifier).
+
+package P2S::Interp;
+
+use P2S::Parser;
+
+func ch($s, $i) { return $i < length($s) ? substr($s, $i, 1) : ""; }
+
+func name_end($s, $j) {
+    while (1) {
+        my $c = ch($s, $j);
+        if ($c =~ /^\w/) { $j++; next; }
+        if ($c eq ":" && ch($s, $j + 1) eq ":" && ch($s, $j + 2) =~ /^\w/) { $j += 2; next; }
+        last;
+    }
+    return $j;
+}
+
+# the position after the bracket that closes the one at $i, or -1
+func close_at($s, $i) {
+    my $o = ch($s, $i);
+    my $c = $o eq "[" ? "]" : "}";
+    my $d = 0;
+    my $n = length($s);
+    while ($i < $n) {
+        my $x = ch($s, $i);
+        if ($x eq "\\") { $i += 2; next; }
+        if ($x eq $o) { $d++; }
+        elsif ($x eq $c) { $d--; if ($d == 0) { return $i + 1; } }
+        $i++;
+    }
+    return -1;
+}
+
+func subscript_ok($s, $i, $mode) {
+    my $c = ch($s, $i);
+    my $e = close_at($s, $i);
+    if ($e < 0) { return 0; }
+    my $in = substr($s, $i + 1, $e - $i - 2);
+    if ($c eq "[") {
+        if ($mode eq "re") { return $in =~ /^-?\d+$/ || $in =~ /^\$\w+(?:\s*[-+]\s*\d+)?$/ ? 1 : 0; }
+        return $in =~ /^\s*[-\$\d]/ || $in =~ /^[A-Z_]+$/ ? 1 : 0;
+    }
+    if ($mode eq "re" && $in =~ /^\d*,?\d*$/) { return 0; }
+    return $in ne "" ? 1 : 0;
+}
+
+# the end of the expression that starts at $i, or -1 when it is just text
+func expr_end($s, $i, $mode) {
+    my $sig = ch($s, $i);
+    my $j = $i + 1;
+    my $c = ch($s, $j);
+    my $subs = 1;
+    if ($sig eq "\$") {
+        if ($c eq "{") {
+            if ($mode eq "re" && substr($s, $j) =~ /^\{\d*,?\d*\}/) { return -1; }
+            $j = close_at($s, $j);
+            if ($j < 0) { return -1; }
+        }
+        elsif ($c eq "\$") {
+            my $k = $j;
+            while (ch($s, $k) eq "\$") { $k++; }
+            if (ch($s, $k) =~ /^[A-Za-z_]/) { $j = name_end($s, $k); }
+            elsif (ch($s, $k) eq "{") { $j = close_at($s, $k); if ($j < 0) { return -1; } }
+            elsif ($mode eq "re") { return -1; }
+            else { return $j + 1; }
+        }
+        elsif ($c eq "#") {
+            my $d = ch($s, $j + 1);
+            if ($d eq "{") { return close_at($s, $j + 1); }
+            if ($d eq "\$") { return name_end($s, $j + 2); }
+            if ($d =~ /^[A-Za-z_]/ && $mode ne "re") { return name_end($s, $j + 1); }
+            return -1;
+        }
+        elsif ($c =~ /^[A-Za-z_]/ || ($c eq ":" && ch($s, $j + 1) eq ":" && ch($s, $j + 2) =~ /^\w/)) { $j = name_end($s, $j); }
+        elsif ($c =~ /^\d/) { while (ch($s, $j) =~ /^\d/) { $j++; } $subs = 0; }
+        elsif ($c eq "&") { return $j + 1; }
+        elsif ($c eq "^" && ch($s, $j + 1) =~ /^[A-Z]/ && $mode ne "re") { return $j + 2; }
+        elsif ($c eq "+" && ch($s, $j + 1) eq "{") { }
+        elsif ($mode ne "re" && $c ne "" && index("@!0,.;/\\+`'", $c) >= 0) {
+            $j++;
+            if ($c ne "@" && $c ne "!") { return $j; }
+            if (substr($s, $j, 2) ne "->") { return $j; }
+        }
+        else { return -1; }
+        if ($c eq "+") { $j++; }
+    } else {
+        if ($c eq "{") { $j = close_at($s, $j); if ($j < 0) { return -1; } }
+        elsif ($c eq "\$") {
+            my $k = $j;
+            while (ch($s, $k) eq "\$") { $k++; }
+            if (ch($s, $k) !~ /^[A-Za-z_]/) { return -1; }
+            $j = name_end($s, $k);
+        }
+        elsif ($c =~ /^[A-Za-z_]/ || ($c eq ":" && ch($s, $j + 1) eq ":" && ch($s, $j + 2) =~ /^\w/)) { $j = name_end($s, $j); }
+        else { return -1; }
+        # one slice at most
+        my $d = ch($s, $j);
+        if (($d eq "[" || $d eq "{") && subscript_ok($s, $j, $mode)) { return close_at($s, $j); }
+        return $j;
+    }
+    while ($subs) {
+        my $d = ch($s, $j);
+        if (($d eq "[" || $d eq "{") && subscript_ok($s, $j, $mode)) { $j = close_at($s, $j); next; }
+        if ($d eq "-" && ch($s, $j + 1) eq ">") {
+            my $x = ch($s, $j + 2);
+            if (($x eq "[" || $x eq "{") && subscript_ok($s, $j + 2, $mode)) { $j = close_at($s, $j + 2); next; }
+            if (substr($s, $j + 2, 2) eq "@*") { return $j + 4; }
+            if (substr($s, $j + 2, 3) eq "\$#*") { return $j + 5; }
+        }
+        last;
+    }
+    return $j;
+}
+
+func split_text($p, $body, $mode, $delim, $line) {
+    my @parts;
+    my $n = length($body);
+    if (index($body, "\$") < 0 && index($body, "@") < 0) { push(@parts, { t => $body }); return \@parts; }
+    my $i = 0;
+    my $from = 0;
+    while ($i < $n) {
+        my $c = ch($body, $i);
+        if ($c eq "\\") { $i += 2; next; }
+        if ($c ne "\$" && $c ne "@") { $i++; next; }
+        my $e = expr_end($body, $i, $mode);
+        if ($e < 0) { $i++; next; }
+        my $src = substr($body, $i, $e - $i);
+        if ($delim ne "" && index($src, "\\" . $delim) >= 0) { $src = join($delim, split("\\\\" . core::quotemeta($delim), $src, -1)); }
+        my $node = undef;
+        my $q = P2S::Parser::new_parser($src, $p->{"file"}, $line);
+        $q->{"toks"} = $p->{"toks"};
+        $q->{"known"} = $p->{"known"};
+        $q->{"protos"} = $p->{"protos"};
+        $q->{"over"} = $p->{"over"};
+        $q->{"lex"} = $p->{"lex"};
+        $q->{"hds"} = $p->{"hds"};
+        my $keep = scalar(@{$p->{"toks"}});
+        try {
+            $node = P2S::Parser::parse_expr($q, 0);
+            if (P2S::Parser::peek($q, 0)->{"k"} ne "eof") { $node = undef; }
+        } catch ($err) {
+            $node = undef;
+        }
+        if (!$node) {
+            if ($mode ne "re") { push(@{$p->{"bad"}}, [$line, $src]); }
+            splice(@{$p->{"toks"}}, $keep);
+            $i++;
+            next;
+        }
+        if ($i > $from) { push(@parts, { t => substr($body, $from, $i - $from) }); }
+        push(@parts, { n => $node, src => $src });
+        $i = $e;
+        $from = $e;
+    }
+    if ($from < $n) { push(@parts, { t => substr($body, $from) }); }
+    return \@parts;
+}
