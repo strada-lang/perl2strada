@@ -340,7 +340,7 @@ func utf8_downgrade($r, $ok = 0) {
 
 ## Config
 our %Config = (intsize => 4, ivsize => 8, uvsize => 8, nvsize => 8, ptrsize => 8, longsize => 8, doublesize => 8, byteorder => "12345678", path_sep => ":",
-    osname => "linux", archname => core::uname()->{"machine"} . "-linux", sh => "/bin/sh", d_fork => "define", useperlio => "define", ivtype => "long", version => "5.38.2",
+    osname => "linux", archname => core::uname()->{"machine"} . "-linux", sh => "/bin/sh", d_fork => "define", d_symlink => "define", d_flock => "define", d_link => "define", d_readlink => "define", d_alarm => "define", d_truncate => "define", useperlio => "define", ivtype => "long", version => "5.38.2",
     sig_name => "ZERO HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS");
 
 ## print
@@ -624,10 +624,40 @@ func stat_list($s) {
 }
 
 ## stat
-func stat($f) { my $s = ref($f) eq "" && typeof($f) eq "str" ? core::stat($f) : core::stat("/dev/fd/" . core::fileno($f)); return P5::stat_list($s); }
+our $last_file;
+func stat($f) { $P5::last_file = $f; my $s = ref($f) eq "" && typeof($f) eq "str" ? core::stat($f) : core::stat("/dev/fd/" . core::fileno($f)); return P5::stat_list($s); }
 
 ## lstat
-func lstat($f) { return P5::stat_list(core::lstat($f)); }
+func lstat($f) { $P5::last_file = $f; return P5::stat_list(core::lstat($f)); }
+
+## ft
+# -X FILE and -X _
+func ft {
+    my ($op, @f) = @_;
+    if (scalar(@f)) { $P5::last_file = $f[0]; }
+    my $f = $P5::last_file;
+    if (!defined($f)) { return ""; }
+    if ($op eq "e") { return -e $f; }
+    if ($op eq "f") { return -f $f; }
+    if ($op eq "d") { return -d $f; }
+    if ($op eq "l") { return -l $f; }
+    if ($op eq "r") { return -r $f; }
+    if ($op eq "w") { return -w $f; }
+    if ($op eq "x") { return -x $f; }
+    if ($op eq "s") { return -s $f; }
+    if ($op eq "z") { return -z $f; }
+    if ($op eq "M" || $op eq "A" || $op eq "C") { return P5::file_age($op, $f); }
+    return P5::file_test($op, $f);
+}
+
+## closedir
+func closedir($d) { return P5::truth(core::closedir($d) == 0); }
+
+## rewinddir
+func rewinddir($d) { return P5::truth(core::rewinddir($d) == 0); }
+
+## fileno
+func fileno($h) { my $n = blessed($h) ? $h->fileno() : core::fileno($h); return defined($n) && $n >= 0 ? $n : undef; }
 
 ## file_age
 func file_age($op, $f) {

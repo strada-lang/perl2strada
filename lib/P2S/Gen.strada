@@ -633,6 +633,7 @@ func gen_pderef($c, $n) {
 
 func class_name($c, $w) {
     if ($w =~ /^::(.*)/) { return $1; }
+    if ($w eq "File::Spec::Unix" && !$c->{"pkgs"}->{$w}) { P2S::Convert::need_module($c, "File::Spec"); return "File::Spec"; }
     return $c->{"classmap"}->{$w} // $w;
 }
 
@@ -1052,7 +1053,10 @@ func gen_rl($c, $n) {
 func gen_ft($c, $n) {
     my $o = $n->{"op"};
     my $e = $n->{"e"};
-    if ($e && $e->{"k"} eq "bw" && $e->{"name"} eq "_") { return unsupported($c, $n, "the file handle _ (the last file looked at)"); }
+    if ($o ne "t" && $c->{"p"}->{"src"} =~ /-[a-zA-Z]\s*\(?\s*_\b(?!\s*=>)|\bl?stat\s*\(?\s*_\b/) {
+        # -d _: the last file looked at
+        return p5($c, "ft") . "(\"" . $o . "\"" . ($e && $e->{"k"} eq "bw" && $e->{"name"} eq "_" ? "" : ", " . ($e ? gen($c, $e) : "\$_")) . ")";
+    }
     if ($o eq "t") { return "core::isatty(core::fileno(" . ($e ? gen($c, $e) : "STDIN") . "))"; }
     my $a = $e ? gen($c, $e) : "\$_";
     if (index("edfrwxlsz", $o) >= 0) { return "-" . $o . " " . $a; }
@@ -1489,10 +1493,10 @@ func anon_call($c, $n, $b) {
 my %NAME = (
     time => "core::time", sqrt => "math::sqrt", sin => "math::sin", cos => "math::cos", exp => "math::exp", log => "math::log",
     atan2 => "math::atan2", fork => "core::fork", getppid => "core::getppid", quotemeta => "core::quotemeta", pack => "core::pack",
-    vec => "core::vec", closedir => "core::closedir", rewinddir => "core::rewinddir", readlink => "core::readlink", umask => "core::umask",
-    alarm => "core::alarm", tell => "core::tell", fileno => "core::fileno", srand => "core::srand", getpgrp => "core::getpgrp"
+    vec => "core::vec", readlink => "core::readlink", umask => "core::umask",
+    alarm => "core::alarm", tell => "core::tell", srand => "core::srand", getpgrp => "core::getpgrp"
 );
-my %HELPER = map { $_ => 1 } qw(localtime gmtime unlink mkdir rmdir rename chdir chmod chown utime symlink link kill system exec wait waitpid
+my %HELPER = map { $_ => 1 } qw(closedir rewinddir fileno localtime gmtime unlink mkdir rmdir rename chdir chmod chown utime symlink link kill system exec wait waitpid
     stat lstat seek truncate flock times getpwnam getpwuid getgrnam getgrgid glob sleep eof read sysread syswrite sysopen sysseek getc opendir readdir fc
     crypt gethostbyname);
 my %TOPIC = map { $_ => 1 } qw(sqrt sin cos exp log quotemeta readlink unlink rmdir lstat stat int hex oct abs length lc uc lcfirst ucfirst chr ord chomp chop defined ref fc glob);
