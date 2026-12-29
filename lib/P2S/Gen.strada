@@ -1941,6 +1941,9 @@ func imported2($c, $n, $m, $f) {
         if (($f eq "carp" || $f eq "cluck") && ($c->{"loose"} || $c->{"p"}->{"src"} =~ /__WARN__/)) { return call_text($c, $n, p5($c, "carp")); }
         return call_text($c, $n, $t);
     }
+    # sub name($): one value is wanted of each argument
+    my $mi = $n->{"args"} ? P2S::Convert::module_info($c, $m) : undef;
+    if ($mi && ($mi->{"proto"}->{$f} // "") =~ /^\(([;\$]*\$[;\$]*)\)$/) { return $t . "(" . proto_args($c, $n, $1) . ")"; }
     return call_text($c, $n, $t);
 }
 
