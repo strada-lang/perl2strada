@@ -1,0 +1,115 @@
+# C2S::Build - a distribution in, a pacco package out.
+
+package C2S::Build;
+
+use C2S::Dist;
+use P2S::Convert;
+use P2S::Helpers;
+use P2S::Source;
+
+# XS modules that have a twin in Perl
+my %TWIN = ("Text::CSV_XS" => "Text::CSV_PP", "Package::Stash::XS" => "Package::Stash::PP", "Clone" => "Clone::PP", "Params::Validate::XS" => "Params::Validate::PP",
+    "Type::Tiny::XS" => "Type::Tiny", "Ref::Util::XS" => "Ref::Util", "Hash::MoreUtils::XS" => "Hash::MoreUtils", "List::MoreUtils::XS" => "List::MoreUtils::PP", "List::SomeUtils::XS" => "List::SomeUtils::PP",
+    "Digest::MurmurHash" => "Digest::MurmurHash3::PurePerl", "Crypt::Rijndael" => "Crypt::Rijndael_PP", "PadWalker" => "", "Class::XSAccessor" => "Class::Accessor::Fast");
+# modules Strada has under another name
+my %OTHER = ("YAML::XS" => "YAML", "YAML::Tiny" => "YAML", "YAML::PP" => "YAML", "YAML::Syck" => "YAML", "XML::LibXML" => "XML", "XML::Parser" => "XML", "XML::Simple" => "XML", "HTML::Parser" => "HTML", "HTML::TreeBuilder" => "HTML",
+    "DBD::SQLite" => "DBI", "DBD::mysql" => "DBI", "DBD::Pg" => "DBI", "Net::SSLeay" => "IO::Socket::SSL", "Compress::Zlib" => "compress", "IO::Compress::Gzip" => "compress", "LWP::UserAgent" => "HTTP::Tiny or LWP",
+    "Redis" => "Redis", "Text::Template" => "Forma or Template", "TOML::Tiny" => "TOML", "Spreadsheet::XLSX" => "XLSX", "Excel::Writer::XLSX" => "XLSX", "PDF::API2" => "PDF", "Crypt::JWT" => "JWT");
+
+func twin($m) { return $TWIN{$m} // ""; }
+func strada_has($m) {
+    # "" or the Strada module to use
+    if ($OTHER{$m}) { return $OTHER{$m}; }
+    if ($m =~ /^JSON::(?:PP|XS|MaybeXS)$|^Cpanel::JSON::XS$/) { return "JSON"; }
+    return P2S::Convert::in_strada($m) ? $m : "";
+}
+
+func pkg_name($dist) {
+    my $n = lc($dist);
+    $n =~ s/[^a-z0-9]+/-/g;
+    $n =~ s/^-+|-+$//g;
+    return $n;
+}
+
+# CPAN's 2.06 or v1.2.3 as pacco's three numbers
+func pkg_version($v) {
+    my @p = map { int($_); } grep { $_ =~ /^\d+$/ } split(/[._]/, ("" . $v) =~ s/^v//r);
+    while (scalar(@p) < 3) { push(@p, 0); }
+    return join(".", @p[0, 1, 2]);
+}
+
+func toml_str($s) {
+    $s = "" . $s;
+    $s =~ s/[\x00-\x1f]+/ /g;
+    $s =~ s/(["\\])/\\$1/g;
+    return "\"" . $s . "\"";
+}
+
+func strada_path($to, $m) { my $r = $m; $r =~ s/::/\//g; return $to . "/lib/" . $r . ".strada"; }
+
+# Converts every module of the distribution $d (C2S::Dist::info) into the
+# package directory $to. $dirs: where the sources of its dependencies are.
+# Returns { notes => { MODULE => [...] }, failed => { MODULE => message },
+#           helpers => 0/1, stubs => { PACKAGE => [names] }, missing => {...} }
+func modules($d, $to, $dirs) {
+    my $r = { notes => {}, failed => {}, helpers => 0, stubs => {}, missing => {}, count => 0 };
+    my $xs = C2S::Dist::xs_functions($d);
+    foreach my $f (@{$d->{"files"}}) { if ($f =~ /^(?:lib|t)\/.*\.(?:pm|t)$|^\w+\.pm$/ && P2S::Source::is_dynamic(core::slurp($d->{"dir"} . "/" . $f))) { $d->{"dynamic"} = 1; } }
+    my @dirs = ($d->{"haslib"} ? $d->{"dir"} . "/lib" : $d->{"dir"}, @{$dirs});
+    foreach my $m (@{$d->{"modules"}}) {
+        my $src = core::slurp($m->{"path"});
+        my $x;
+        try { $x = P2S::Convert::convert($src, $m->{"path"}, { dirs => \@dirs, module => 1, loose => 1, symtab => $d->{"dynamic"} }); }
+        catch ($e) {
+            my $t = "" . $e;
+            chomp($t);
+            $t =~ s/^\Q$d->{"dir"}\E\///;
+            $r->{"failed"}->{$m->{"name"}} = $t;
+            next;
+        }
+        my $text = $x->{"text"};
+        my @st = grep { $text !~ /^\s*func $_\b/m } @{$xs->{$m->{"name"}} // []};
+        if (scalar(@st)) {
+            $text =~ s/P5::unsupported\("(?:XSLoader|DynaLoader|bootstrap)[^"]*"\)/1/g;
+            $text .= "\n# written in C in the original: not converted\n";
+            foreach my $n (@st) { $text .= "func " . $n . " { die(\"" . $m->{"name"} . "::" . $n . " is written in C in the original and was not converted\\n\"); }\n"; }
+            $r->{"stubs"}->{$m->{"name"}} = \@st;
+        }
+        if ($text =~ /^use P5;/m) { $r->{"helpers"} = 1; }
+        my $p = strada_path($to, $m->{"name"});
+        C2S::Dist::make_dir(core::dirname($p));
+        core::spew($p, $text);
+        $r->{"count"}++;
+        if (scalar(@{$x->{"warnings"}})) { $r->{"notes"}->{$m->{"name"}} = $x->{"warnings"}; }
+    }
+    return $r;
+}
+
+func write_meta($d, $to, $deps, $helpers) {
+    my $first = scalar(@{$d->{"modules"}}) ? $d->{"modules"}->[0]->{"name"} : $d->{"name"};
+    my $abs = $d->{"abstract"};
+    if ($abs eq "" || lc($abs) eq "unknown") { $abs = $d->{"name"} . " from CPAN"; }
+    my $t = "# made by cpan2strada from " . $d->{"name"} . " " . $d->{"version"} . "\n[package]\nname = " . toml_str(pkg_name($d->{"name"})) . "\nversion = " . toml_str(pkg_version($d->{"version"})) . "\ndescription = " . toml_str($abs) . "\nlicense = " . toml_str($d->{"license"}) . "\nkeywords = [\"cpan\"]\n\n[dependencies]\n";
+    if ($helpers) { $t .= "perl5-compat = \"*\"\n"; }
+    foreach my $k (sort(keys(%{$deps}))) { $t .= $k . " = \"" . $deps->{$k} . "\"\n"; }
+    core::spew($to . "/pacco.toml", $t);
+    my $lic = 0;
+    foreach my $f (@{$d->{"files"}}) {
+        if ($f =~ /^(?:LICEN[CS]E|COPYING|Artistic|Copying)[\w.-]*$/i) { my $n = $f =~ /^LICEN/i ? $f : "LICENSE-" . $f; core::spew($to . "/" . $n, core::slurp($d->{"dir"} . "/" . $f)); $lic = 1; }
+    }
+    my $rd = "# " . $first . " for Strada\n\n" . $abs . "\n\nThis is the CPAN distribution " . $d->{"name"} . " " . $d->{"version"} . ", converted from Perl by\n`cpan2strada`. The original is at https://metacpan.org/dist/" . $d->{"name"} . "\n\n"
+        . "Original author" . (scalar(@{$d->{"authors"}}) == 1 ? "" : "s") . ":\n\n" . (scalar(@{$d->{"authors"}}) ? join("", map { my $a = $_; $a =~ s/\s*<[^>]*>//g; "- " . $a . "\n"; } @{$d->{"authors"}}) : "- see the original\n")
+        . "\nLicense: " . ($d->{"license"} ne "" ? $d->{"license"} : "not stated in the original's metadata; look there before you share this") . "\n\nCONVERSION.md says what was not converted and how the tests went.\n";
+    core::spew($to . "/README.md", $rd);
+    return $lic;
+}
+
+# the package of the helper functions that converted modules share
+func write_helpers($root) {
+    my $to = $root . "/perl5-compat";
+    C2S::Dist::make_dir($to . "/lib");
+    core::spew($to . "/lib/P5.strada", P2S::Helpers::all());
+    C2S::Dist::make_dir($to . "/lib/P5");
+    core::spew($to . "/lib/P5/Temp.strada", P2S::Helpers::temp());
+    core::spew($to . "/pacco.toml", "[package]\nname = \"perl5-compat\"\nversion = \"1.0.0\"\ndescription = \"Perl behaviour that programs converted by perl2strada rely on\"\nlicense = \"MIT\"\nkeywords = [\"perl\"]\n\n[dependencies]\n");
+}

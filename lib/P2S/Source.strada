@@ -1,0 +1,181 @@
+# P2S::Source - small changes to the Perl text before it is read, and what can
+# be seen in it without reading it.
+
+package P2S::Source;
+
+use P2S::Parser;
+
+func prepare($s) {
+    $s =~ s/\r\n/\n/g;
+    # use_ok("X", LIST) loads X and imports from it
+    $s =~ s/(?<=[\n;{])([ \t]*)((?:main)?(?:::)?use_ok[ \t]*\(?[ \t]*(['"]|(?=[A-Z]\w*(?:::\w+)+))([\w:]+)\3[ \t]*(?:(?:,|=>)[ \t]*([^;\n]*?))?[ \t]*\)?[ \t]*(?=;|\}|\n|or\b|\|\|))/use_line($1, $2, $4, $5)/ge;
+    $s =~ s/(?<=[\n;{])([ \t]*)(require_ok[ \t]*\(?[ \t]*(['"])([\w:]+)\3)/$1 . "use " . $4 . " (); " . $2/ge;
+    # import X LIST;   require X; X->import(LIST);
+    $s =~ s/(?<=\n)([ \t]*)import[ \t]+([A-Z][\w:]*)([ \t]+(?:qw|\(|'|")[^;]*);/$1 . "use " . $2 . $3 . ";"/ge;
+    $s =~ s/(?<=\n)([ \t]*)(?:require[ \t]+([A-Z][\w:]*);\s*)\2->import(?:[ \t]*\(([^;]*)\))?;/$1 . "use " . $2 . (($3 \/\/ "") ne "" ? " (" . $3 . ")" : "") . ";"/ge;
+    # $VERSION = eval $VERSION;
+    $s =~ s/(\$VERSION\s*=\s*)eval\s+(\$VERSION\s*;)/$1 . $2/ge;
+    # eval sprintf q{... %s ...}, map { perlstring($_) } LIST;  the texts are variables
+    $s =~ s/\beval\s+sprintf\s*(\(?)\s*q\s*(\{(?:[^{}]|(?2))*\})\s*,([^;]*);/eval_template($&, $1, $2, $3)/gse;
+    # does this text work as a pattern, as a string?
+    $s =~ s/\beval(\s*)"''\s*=~\s*m?(\/[^"\/]*\/[a-z]*);\s*1;?\s*"/"eval {my \$text_0 = qr" . $2 . "; 1}"/ge;
+    $s =~ s/\beval(\s*)"qq\{([^"{}]*(?:\[[^"{}]*\])?)\};\s*1;?\s*"/"eval {my \$text_0 = \"" . $2 . "\"; 1}"/ge;
+    # eval "TEXT" with nothing to fill in is a block
+    $s =~ s/\beval(\s+)'((?:[^'\\]|\\.)*)'/eval_text($&, $1, $2)/gse;
+    $s =~ s/\beval(\s+)"([^"\\\$\@]*)"/eval_text($&, $1, $2)/gse;
+    $s =~ s/\beval(\s*)(?:q|qq)\s*(\{(?:[^{}]|(?2))*\})/eval_text($&, $1, substr($2, 1, length($2) - 2))/gse;
+    # Strada's own import() does it
+    $s =~ s/^[ \t]*\*import[ \t]*=[ \t]*\\&Exporter::import[ \t]*;//gm;
+    # my $   foo
+    $s =~ s/(\b(?:my|our)[ \t]+[\$\@%])[ \t]+(?=[a-zA-Z_])/$1/g;
+    # $^V ge v5.36.0
+    $s =~ s/(\b(?:ge|gt|le|lt|eq|ne)\s+)(v\d+(?:\.\d+)+)(?![\w.])/$1 . "'" . $2 . "'"/ge;
+    # $x = qr{ ... (??{ $x }) ... }x;  a pattern that holds itself: written out,
+    # ten levels deep
+    $s =~ s/((?:my|our)?[ \t]*)(\$\w+)([ \t]*=[ \t]*)(qr(\{(?:[^{}]|(?5))*\})[a-z]*)[ \t]*;/recursive_qr($&, $1, $2, $4)/ge;
+    # the whole file: do { local $/, <$fh> }   do { local (@ARGV, $/) = FILE; <> }
+    $s =~ s/\bdo(\s*\{\s*)local\s+\$\/\s*,\s*(<\$?\w+>\s*;?\s*\})/"do" . $1 . "local \$\/; " . $2/ge;
+    $s =~ s/\bdo\s*\{\s*local\s*\(\s*(?:\@ARGV\s*,\s*\$\/|\$\/\s*,\s*\@ARGV)\s*\)\s*=\s*(?:\(\s*undef\s*,\s*)?(\$\w+|"[^"]*"|'[^']*')\s*\)?\s*;\s*<(?:ARGV)?>\s*;?\s*\}/"do { open(my \$text_fh, \"<\", " . $1 . "); local \$\/; <\$text_fh> }"/ge;
+    # local *NAME; *NAME = $ref;   @NAME and %NAME are then what $ref refers to
+    for (my $i = 0; $i < 5; $i++) {
+        my $was = $s;
+        $s =~ s/((?:^|(?<=[;{]))[ \t]*)local\s*\(?\s*((?:\*\w+\s*,\s*)*\*\w+)\s*\)?\s*;(.*?)(?=^\}|\z)/local_globs($&, $1, $2, $3)/gmse;
+        if ($s eq $was) { last; }
+    }
+    # the reason why a test may fail
+    if ($s =~ /\bTest::(?:More|Most|Simple)\b/ && $s =~ /\$(?:Test::More::|main::)?TODO\b/) {
+        $s =~ s/\bour\s+\$TODO\s*;//g;
+        $s =~ s/\buse\s+vars\s+(?:qw\s*\(\s*\$TODO\s*\)|'\$TODO')\s*;//g;
+        $s =~ s/(?:\bour\s+)?\$(?:Test::More::|main::)?TODO\b/"\$Test::todo"/ge;
+    }
+    # eval qq| ... |   is  eval "..."
+    $s =~ s/\beval(\s*)qq\s*([|!~])([^"\\]*?)\2/"eval" . $1 . "\"" . $3 . "\""/gse;
+    return $s;
+}
+
+func element_names($names, $from, $scalar) {
+    my @o;
+    my $e = $from =~ /^\{\s*(.*?)\s*\}$/s ? $1 : $from;
+    while ($names =~ /(\w+)/g) { push(@o, $1); }
+    my $i = 0;
+    foreach my $x (@o) { $scalar->{$x} = 1; }
+    if ($e !~ /^\$\w+$|\]$/) { $e = "(" . $e . ")"; }
+    return "(" . join(", ", map { "\$" . $_ . "_ref" } @o) . ") = (" . join(", ", map { "\\" . $e . "->[" . $i++ . "]" } @o) . ")";
+}
+
+func local_globs($all, $in, $names, $t) {
+    my @n;
+    while ($names =~ /(\w+)/g) { push(@n, $1); }
+    # (*a, *b) = \(@{X});   names of the elements of an array
+    my %scalar;
+    $t =~ s/\(((?:\s*\*\w+\s*,)*\s*\*\w+\s*)\)\s*=\s*\\\s*\(\s*\@(\{(?:[^{}]|(?2))*\}|\$\w+)\s*\)/element_names($1, $2, \%scalar)/ge;
+    # *a = \$h{x};   $a is then that element
+    foreach my $x (@n) { if ($t =~ /\*$x\s*=\s*\\\s*\$/ && $t !~ /[\@%]$x\b|\$$x\s*[\[{]|\*$x\s*=\s*+(?!\\\s*\$)/) { $scalar{$x} = 1; $t =~ s/\*$x(\s*=)/"\$" . $x . "_ref" . $1/ge; } }
+    foreach my $x (keys(%scalar)) { $t =~ s/\$(?:\{$x\}|$x\b(?!_ref|\s*[\[{]))/"\${\$" . $x . "_ref}"/ge; }
+    foreach my $x (@n) { if ($scalar{$x}) { next; } if ($t !~ /\*$x\s*=\s*[\$\\](?!&)/ || $t =~ /<$x>|\\\*$x\b|\(\s*$x\s*,/) { return $all; } }
+    foreach my $x (@n) {
+        if ($scalar{$x}) { next; }
+        my $r = "\$" . $x . "_ref";
+        $t =~ s/\*$x(\s*=)/$r . $1/ge;
+        $t =~ s/\$#\{?$x\b\}?/"\$#{" . $r . "}"/ge;
+        $t =~ s/\$$x(?=\s*[\[{])/$r . "->"/ge;
+        $t =~ s/([\@%])$x\b(?!\s*[\[{])/$1 . "{" . $r . "}"/ge;
+        $t =~ s/\@$x(?=\s*[\[{])/"\@{" . $r . "}"/ge;
+    }
+    return $in . "my (" . join(", ", map { "\$" . $_ . "_ref" } @n) . ");" . $t;
+}
+
+func recursive_qr($all, $decl, $v, $re) {
+    my $t = $re;
+    $t =~ s/\(\?\?\{\s*(\$\w+)\s*\}\)/$1 eq $v ? $v : $&/ge;
+    if ($t eq $re) { return $all; }
+    return $decl . $v . " = qr{(?!)}; " . $v . " = " . $t . " for 1 .. 10;";
+}
+
+func with_required($s, $file) {
+    # require "./t/util.pl";   the text of that file goes in front
+    my $front = "";
+    my $dir = core::dirname($file // ".");
+    my @found;
+    while ($s =~ /^[ \t]*(?:require|do)\s+(["'])((?:\.\/)?[\w\/.-]+\.pl)\1\s*;/mg) { push(@found, [$&, $2]); }
+    my %seen;
+    foreach my $x (@found) {
+        my $rel = $x->[1];
+        $rel =~ s/^\.\///;
+        my $p = "";
+        foreach my $d ($dir, $dir . "/..", $dir . "/../..") { if ($p eq "" && -f $d . "/" . $rel) { $p = $d . "/" . $rel; } }
+        if ($p eq "") { next; }
+        my $i = index($s, $x->[0]);
+        $s = substr($s, 0, $i) . substr($s, $i + length($x->[0]));
+        if ($seen{$p}++) { next; }
+        my $t = core::slurp($p);
+        $t =~ s/^__(?:END|DATA)__\s*$.*//ms;
+        $t =~ s/\n\s*1\s*;\s*$/\n/;
+        $front .= $t . "\n";
+    }
+    return $front eq "" ? $s : $front . "package main;\n" . $s;
+}
+
+# the text without documentation, comments of whole lines and what follows
+# __END__
+func code_only($s) {
+    $s =~ s/^__(?:END|DATA)__\s*$.*//ms;
+    $s =~ s/^=[a-zA-Z].*?(?:^=cut\b[^\n]*$|\z)//gms;
+    $s =~ s/^\s*#[^\n]*$//gm;
+    return $s;
+}
+
+func eval_text($all, $ws, $t) {
+    if ($all =~ /^eval\s*qq/ && $t =~ /[\\\$\@]/) { return $all; }
+    if ($t =~ /^\s*(?:use|require)\s+[\w:]+[^;]*;?\s*(?:1;?)?\s*$/ && $all =~ /'/) { return $all; }
+    $t =~ s/\\([\\'])/$1/g;
+    try {
+        my $p = P2S::Parser::new_parser($t, "eval", 1);
+        P2S::Parser::parse_file($p);
+    } catch ($e) { return $all; }
+    return "eval" . $ws . "{" . $t . "}";
+}
+
+func eval_template($all, $par, $t, $l) {
+    if ($par ne "") { $l =~ s/\)\s*$//; }
+    # perlstring() quotes a text for the source; a variable needs no quotes
+    $l =~ s/\bmap\s*\{\s*(?:B::)?perlstring\s*\(?\s*\$_\s*\)?\s*\}\s*/ /g;
+    $l =~ s/\bmap\s*\(\s*(?:B::)?perlstring\s*\(\s*\$_\s*\)\s*,([^()]*)\)/ $1/g;
+    if ($l =~ /perlstring|[()]/) { return $all; }
+    my $k = 0;
+    $t = substr($t, 1, length($t) - 2);
+    $t =~ s/%([sd%])/$1 eq "%" ? "%" : "\$text_" . $k++/ge;
+    my $r = "do { my (" . join(", ", map { "\$text_" . $_ } (0 .. $k - 1)) . ") = (" . $l . "); " . $t . " };";
+    try { P2S::Parser::parse_file(P2S::Parser::new_parser($r, "eval", 1)); } catch ($e) { return $all; }
+    return $r;
+}
+
+func use_line($ws, $all, $m, $l) {
+    $l = $l // "";
+    if ($l =~ /^[\d._]+$/) { $l = ""; }
+    # use_ok "X", ();   the last ) was taken for the call's
+    if (($l =~ tr/(//) > ($l =~ tr/)//)) { $l .= ")"; }
+    if ($l =~ /^\(\s*\)$/) { return $ws . "use " . $m . " (); use_ok('" . $m . "')"; }
+    return $ws . "use " . $m . ($l ne "" ? " (" . $l . ")" : "") . "; use_ok('" . $m . "')";
+}
+
+# *{"...::NAME"} = ...: the names that are written out
+func glob_tails($s) {
+    my %t;
+    while ($s =~ /\*\{\s*(?:"[^"\n]*::(\w+)"|[^}"'\n]*["']::(\w+)["'])\s*\}\s*=/g) { $t{$1 // $2} = 1; }
+    return [keys(%t)];
+}
+
+# does the text make or look up functions by name while it runs?
+func is_dynamic($s) { return $s =~ /\*\{\s*["'\$]|\*\$\w|&\{\s*["'\$]|\\&\$\w|defined\s*\(?\s*&\$|@\{\s*"[^"]*::|\$\{\s*"[^"]*::/ ? 1 : 0; }
+
+my %chars;
+
+# the code of a character's Unicode name; Perl knows them, when it is there
+func char_code($n) {
+    if (!exists($chars{$n})) {
+        my $t = core::qx("perl -Mcharnames=:full -e 'print charnames::vianame(\"" . $n . "\") // -1' 2>/dev/null");
+        $chars{$n} = defined($t) && $t =~ /^\d+$/ ? int($t) : -1;
+    }
+    return $chars{$n};
+}

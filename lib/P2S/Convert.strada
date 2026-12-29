@@ -14,6 +14,7 @@ use P2S::Interp;
 use P2S::Analyze;
 use P2S::Gen;
 use P2S::Helpers;
+use P2S::Source;
 
 # modules Strada has under the same name
 my %HAVE = map { $_ => 1 } qw(Algorithm::Diff Archive::Tar Archive::Zip Benchmark Carp Config::Tiny Cwd Data::Dumper Date::Parse DateTime DBI
@@ -25,10 +26,10 @@ my %HAVE = map { $_ => 1 } qw(Algorithm::Diff Archive::Tar Archive::Zip Benchmar
     Text::Diff Text::ParseWords Text::Table Text::Tabs Text::Wrap Tie::Array Tie::Hash Tie::Scalar Time::Local Time::Piece Time::Seconds
     Unicode::Normalize Unicode::Collate URI URI::Escape YAML);
 # modules whose functions are mapped one by one
-my %MAPPED = map { $_ => 1 } qw(POSIX Scalar::Util List::Util Time::HiRes Test::More Test::Simple builtin JSON JSON::PP JSON::XS Cpanel::JSON::XS JSON::MaybeXS);
-my %PRAGMA = map { $_ => 1 } qw(strict warnings utf8 feature vars bytes less sort locale diagnostics experimental subs mro open version lib parent base constant
+my %MAPPED = map { $_ => 1 } qw(Test POSIX Scalar::Util List::Util Time::HiRes Test::More Test::Simple builtin JSON JSON::PP JSON::XS Cpanel::JSON::XS JSON::MaybeXS);
+my %PRAGMA = map { $_ => 1 } qw(strict warnings warnings::register utf8 feature vars bytes less sort locale diagnostics experimental subs mro open version lib parent base constant
     overload integer autodie bignum bigint bigrat re encoding filetest if threads threads::shared English FindBin Exporter Symbol SelectSaver IO::Handle IO::File
-    FileHandle Tie::RefHash attributes fields sigtrap vmsish blib charnames UNIVERSAL Config XSLoader DynaLoader B AutoLoader SelfLoader Try::Tiny Data::Dump);
+    FileHandle Tie::RefHash attributes fields sigtrap vmsish blib charnames UNIVERSAL Config XSLoader DynaLoader B AutoLoader SelfLoader Try::Tiny Carp::Heavy Clone);
 # what a plain "use Module;" imports
 my %DEFAULT = (
     "Data::Dumper" => "Dumper", "Carp" => "carp croak confess", "Cwd" => "cwd getcwd", "File::Basename" => "basename dirname fileparse fileparse_set_fstype",
@@ -40,9 +41,9 @@ my %DEFAULT = (
     "URI::Escape" => "uri_escape uri_unescape uri_escape_utf8", "YAML" => "Dump Load", "Memoize" => "memoize unmemoize", "Pod::Usage" => "pod2usage", "IPC::Open2" => "open2", "IPC::Open3" => "open3",
     "Math::Trig" => "pi tan deg2rad rad2deg asin acos atan sinh cosh tanh sec csc cot", "Unicode::Normalize" => "NFC NFD NFKC NFKD", "Date::Parse" => "str2time strptime",
     "Benchmark" => "timeit timethis timethese timediff timestr", "Fcntl" => "O_RDONLY O_WRONLY O_RDWR O_CREAT O_EXCL O_TRUNC O_APPEND O_NONBLOCK F_GETFD F_SETFD F_GETFL F_SETFL FD_CLOEXEC",
-    "POSIX" => "floor ceil fmod pow strftime mktime strtol strtod isatty setsid _exit tan asin acos atan sinh cosh tanh log10 ctime LONG_MAX LONG_MIN DBL_MAX DBL_MIN DBL_EPSILON INT_MAX INT_MIN UINT_MAX WNOHANG EXIT_SUCCESS EXIT_FAILURE toupper tolower strerror dup2 isspace isdigit isalpha ispunct EINTR ENOENT EACCES EEXIST EAGAIN WIFEXITED WEXITSTATUS WIFSIGNALED WTERMSIG",
+    "POSIX" => "floor ceil fmod pow strftime mktime strtol strtod isatty setsid _exit tan asin acos atan sinh cosh tanh log10 ctime LONG_MAX LONG_MIN DBL_MAX DBL_MIN DBL_EPSILON INT_MAX INT_MIN UINT_MAX WNOHANG EXIT_SUCCESS EXIT_FAILURE toupper tolower strerror dup2 isspace isdigit isalpha ispunct LC_ALL LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES setlocale localeconv tzset EINTR ENOENT EACCES EEXIST EAGAIN WIFEXITED WEXITSTATUS WIFSIGNALED WTERMSIG",
     "Test::More" => "ok is isnt like unlike is_deeply cmp_ok skip todo_skip pass fail diag note explain plan done_testing can_ok isa_ok new_ok use_ok require_ok subtest BAIL_OUT eq_array eq_hash",
-    "Test::Simple" => "ok", "JSON" => "encode_json decode_json to_json from_json", "JSON::PP" => "encode_json decode_json", "JSON::XS" => "encode_json decode_json",
+    "Test::Simple" => "ok", "Test" => "plan ok skip", "JSON" => "encode_json decode_json to_json from_json", "JSON::PP" => "encode_json decode_json", "JSON::XS" => "encode_json decode_json",
     "Cpanel::JSON::XS" => "encode_json decode_json", "JSON::MaybeXS" => "encode_json decode_json"
 );
 my %TAGS = ("Fcntl" => "LOCK_SH LOCK_EX LOCK_NB LOCK_UN SEEK_SET SEEK_CUR SEEK_END", "POSIX" => "");
@@ -51,9 +52,28 @@ my %BLOCKFN = map { $_ => 1 } qw(first any all none notall reduce reductions sum
 my %CONSTFN = map { $_ => 1 } qw(LOCK_SH LOCK_EX LOCK_NB LOCK_UN SEEK_SET SEEK_CUR SEEK_END O_RDONLY O_WRONLY O_RDWR O_CREAT O_EXCL O_TRUNC O_APPEND O_NONBLOCK
     LONG_MAX LONG_MIN DBL_MAX DBL_MIN DBL_EPSILON INT_MAX INT_MIN UINT_MAX WNOHANG EXIT_SUCCESS EXIT_FAILURE pi EINTR ENOENT EACCES EEXIST EAGAIN);
 
+# does Strada have MODULE itself (not a pragma)?
+func in_strada($m) { return $HAVE{$m} || $MAPPED{$m} ? 1 : 0; }
+func is_pragma($m) { return $PRAGMA{$m} ? 1 : 0; }
+
 func knows_names($m) { return $MAPPED{$m} ? 1 : 0; }
 
 func have_module($c, $m) { return $HAVE{$m} || $MAPPED{$m} || $PRAGMA{$m} || module_info($c, $m) ? 1 : 0; }
+
+# nothing here has the module: asking for it fails, as it does in Perl
+func unknown_module($c, $m) {
+    if (!$c->{"loose"}) { return 0; }
+    if ($m =~ /^(?:CORE|SUPER|UNIVERSAL|utf8|Internals|main|P5|Exporter|B|Carp::Heavy)$/ || $m !~ /^[A-Z]/) { return 0; }
+    if ($HAVE{$m} || $MAPPED{$m} || $PRAGMA{$m} || $c->{"pkgs"}->{$m} || $c->{"used"}->{$m} || $c->{"classmap"}->{$m}) { return 0; }
+    return module_info($c, $m) ? 0 : 1;
+}
+
+# is M::NAME made by the module itself when it runs?
+func made_later($c, $m, $f) {
+    if ($HAVE{$m} || $MAPPED{$m} || $PRAGMA{$m} || $c->{"pkgs"}->{$m}) { return 0; }
+    my $i = module_info($c, $m);
+    return $i && $i->{"dyn"} && !$i->{"subs"}->{$f} && !$i->{"subs"}->{"AUTOLOAD"} ? 1 : 0;
+}
 
 func need_module($c, $m) {
     if ($m eq "" || $m eq "main" || $m eq "P5" || $MAPPED{$m} || $PRAGMA{$m} || $c->{"pkgs"}->{$m} || $c->{"used"}->{$m}) { return; }
@@ -61,13 +81,48 @@ func need_module($c, $m) {
     if ($HAVE{$m} || module_info($c, $m)) { $c->{"adduse"}->{$m} = 1; if (!$HAVE{$m}) { $c->{"mods"}->{$m} = module_info($c, $m)->{"path"}; } }
 }
 
+# every module that the text names: one is asked for by a name made while the
+# program runs
+func maybe_modules($c) {
+    if ($c->{"maybe"}) { return; }
+    $c->{"maybe"} = 1;
+    # names in the documentation and in comments are not used
+    my $s = P2S::Source::code_only($c->{"p"}->{"src"});
+    my %seen;
+    while ($s =~ /\b([A-Z]\w*(?:::\w+)+)\b/g) {
+        my $m = $1;
+        if ($seen{$m}++ || $HAVE{$m} || $MAPPED{$m} || $PRAGMA{$m}) { next; }
+        if ($c->{"module"} && $m eq ($c->{"pkg"} // "")) { next; }
+        need_module($c, $m);
+    }
+}
+
 func class_used($c, $m) {
     if ($m =~ /^JSON(?:::(?:PP|XS|MaybeXS))?$|^Cpanel::JSON::XS$/) { $c->{"classmap"}->{$m} = "P5::JSON"; $c->{"helpers"}->{"JSON"} = 1; return; }
+    if ($m eq "File::Temp" && $c->{"p"}->{"src"} =~ /File::Temp\s*->\s*new|new\s+File::Temp/) { $c->{"classmap"}->{$m} = "P5::Temp"; $c->{"helpers"}->{"Temp"} = 1; $c->{"tempobj"} = 1; $c->{"adduse"}->{$m} = 1; return; }
     if ($m eq "IO::File" || $m eq "FileHandle") { $c->{"classmap"}->{$m} = "P5::File"; $c->{"helpers"}->{"File"} = 1; return; }
     need_module($c, $m);
 }
 
 # ---- the modules of the program ----
+
+func listed_names($s, $sig, $v, $seen) {
+    # the names in the lists that the list $v is made of:
+    #   our @EXPORT_OK = (@FUNCS, @VARS);
+    my @o;
+    $seen->{$v} = 1;
+    if ($s !~ /\Q$sig$v\E\s*=\s*([^;]*);/) { return \@o; }
+    my $t = $1;
+    my @in;
+    while ($t =~ /\@\{?(\w+)/g) { push(@in, $1); }
+    foreach my $x (@in) {
+        if ($seen->{$x} || $s !~ /\@$x\s*=\s*([^;]*);/) { next; }
+        my $l = $1;
+        $l =~ s/\bqw\b|['",()\[\]{}&]/ /g;
+        push(@o, (grep { $_ =~ /^[A-Za-z_]\w*$/ } split(" ", $l)), @{listed_names($s, "@", $x, $seen)});
+    }
+    return \@o;
+}
 
 func module_info($c, $m) {
     if (exists($c->{"modinfo"}->{$m})) { return $c->{"modinfo"}->{$m}; }
@@ -88,12 +143,19 @@ func module_info($c, $m) {
                 my @n = grep { /^\w+$/ } split(" ", $l);
                 if ($w eq "EXPORT") { push(@e, @n); } else { push(@k, @n); }
             }
+            while ($s =~ /push\s*\(?\s*\@(EXPORT(?:_OK)?)\s*,\s*qw\s*[\(\[\{\/<|]([^\)\]\}\/>|]*)/g) { my $w = $1; my @n = grep { /^\w+$/ } split(" ", $2); if ($w eq "EXPORT") { push(@e, @n); } else { push(@k, @n); } }
+            if ($s =~ /%EXPORT_TAGS\s*=\s*\((.*?)\)\s*;/s) { my $t = $1; while ($t =~ /\[\s*(?:qw\s*[\(\[\{\/<|])?([^\]\)\}\/>|]*)/g) { my $l = $1; $l =~ s/['",]/ /g; push(@k, grep { /^\w+$/ } split(" ", $l)); } }
+            push(@e, @{listed_names($s, "@", "EXPORT", {})});
+            push(@k, @{listed_names($s, "@", "EXPORT_OK", {})}, @{listed_names($s, "%", "EXPORT_TAGS", {})});
             my %consts;
             while ($s =~ /use\s+constant\s+(\w+)/g) { $consts{$1} = 1; }
             if ($s =~ /use\s+constant\s*\{(.*?)\}/s) { my $t = $1; while ($t =~ /(\w+)\s*=>/g) { $consts{$1} = 1; } }
             my %proto;
             while ($s =~ /sub\s+(\w+)\s*(\([\$\@%&*;\\\[\]]*\))/g) { $proto{$1} = $2; }
-            $r = { path => $p, export => \@e, ok => \@k, consts => \%consts, proto => \%proto, import => $s =~ /\bsub\s+import\b/ ? 1 : 0 };
+            my %subs = %consts;
+            while ($s =~ /^\s*(?:sub\s+|\*)(\w+)\b/mg) { $subs{$1} = 1; }
+            my $dyn = $s =~ /^\s*\*\{/m ? 1 : 0;      # makes functions while it runs
+            $r = { subs => \%subs, dyn => $dyn, path => $p, export => \@e, ok => \@k, consts => \%consts, proto => \%proto, import => $s =~ /\bsub\s+import\b/ ? 1 : 0 };
             last;
         }
     }
@@ -113,8 +175,11 @@ func word_list($n) {
     return [];
 }
 
+my %ALIAS = ("File::Spec::Unix" => "File::Spec", "Tie::StdHash" => "Tie::Hash", "Tie::StdArray" => "Tie::Array", "Tie::StdScalar" => "Tie::Scalar", "Tie::ExtraHash" => "Tie::Hash");
+
 func on_use($c, $p, $n) {
     my $m = $n->{"mod"};
+    if ($m eq "Clone") { $c->{"imp"}->{"clone"} = "Clone"; $p->{"known"}->{"clone"} = 1; }
     if ($n->{"word"} ne "use" || $m eq "") { return; }
     $c->{"used"}->{$m} = 1;
     if ($m eq "constant") { note_consts($c, $p, $n); return; }
@@ -131,6 +196,8 @@ func on_use($c, $p, $n) {
     my $info = $HAVE{$m} || $MAPPED{$m} ? undef : module_info($c, $m);
     my $l = word_list($n->{"args"});
     my @names;
+    if ($m eq "Scalar::Util" && $l) { foreach my $w (@{$l}) { if ($w =~ /^(?:blessed|reftype|refaddr|looks_like_number|weaken|readonly|isweak|openhandle)$/) { $p->{"protos"}->{$w} = "\$"; } } }
+    if ($m eq "POSIX" && $l && scalar(grep { $_ =~ /^:/ } @{$l})) { foreach my $w (split(" ", "LC_ALL LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES setlocale localeconv")) { $c->{"imp"}->{$w} = $m; $p->{"known"}->{$w} = 1; if ($w =~ /^LC/) { $p->{"protos"}->{$w} = "0"; } } }
     my @def = $info ? @{$info->{"export"}} : split(" ", $DEFAULT{$m} // "");
     if (!$l) { @names = @def; }
     else {
@@ -200,7 +267,7 @@ func gen_constants($c, $n) {
         }
         if ($lit) { push(@o, "func " . $nm . " { return " . P2S::Gen::gen($c, $v0) . "; }"); next; }
         # made once, when the program starts
-        my $list = scalar(@v) != 1 || ($v[0]->{"k"} eq "paren") || P2S::Analyze::arg_count($v[0]) == 0 ? 1 : 0;
+        my $list = scalar(@v) != 1 || $v0->{"k"} eq "paren" || P2S::Analyze::arg_count($v0) == 0 ? 1 : 0;
         my $t = join(", ", map { P2S::Gen::gen($c, $_) } @v);
         if ($list) { push(@o, "my \@const_" . $nm . " = (" . $t . ");\nfunc " . $nm . " { return \@const_" . $nm . "; }"); }
         else { push(@o, "my \$const_" . $nm . " = " . $t . ";\nfunc " . $nm . " { return \$const_" . $nm . "; }"); }
@@ -265,12 +332,14 @@ func gen_overload($c, $n) {
 func extend_text($c, $l) {
     my @p = grep { $_ ne "Exporter" && $_ ne "-norequire" && $_ ne "" && $_ ne "DynaLoader" && $_ ne "AutoLoader" } @{$l};
     if (!scalar(@p)) { return ""; }
+    push(@{$c->{"parents"}->{$c->{"pkg"}}}, @p);
     my $u = "";
     foreach my $p (@p) { if (!$c->{"pkgs"}->{$p} && !$c->{"useseen"}->{$p}) { $c->{"useseen"}->{$p} = 1; $u .= use_text($c, $p, 0) . "\n"; } }
     return $u . "extends " . join(", ", @p) . ";";
 }
 
 func use_text($c, $m, $line) {
+    if ($ALIAS{$m}) { $m = $ALIAS{$m}; if ($c->{"useseen"}->{$m}) { return ""; } $c->{"useseen"}->{$m} = 1; }
     if (!$HAVE{$m}) {
         my $i = module_info($c, $m);
         if ($i) { $c->{"mods"}->{$m} = $i->{"path"}; if ($i->{"import"}) { P2S::Analyze::warn_at($c, $line, $m . " has an import() of its own: Strada passes it the using package first"); } }
@@ -283,6 +352,7 @@ func use_text($c, $m, $line) {
 func gen_use($c, $n) {
     my $m = $n->{"mod"};
     my $line = $n->{"line"};
+    if ($n->{"word"} eq "no" && $m eq "integer") { $c->{"integer"} = 0; }
     if ($m eq "" || $n->{"word"} eq "no") { return ""; }
     if ($m eq "constant") { return gen_constants($c, $n); }
     if ($m eq "overload") { return gen_overload($c, $n); }
@@ -296,11 +366,12 @@ func gen_use($c, $n) {
         foreach my $d (@{word_list($n->{"args"}) // []}) { $d =~ s/^\$FindBin::(?:Real)?Bin\/?/$c->{"dirpfx"}/; push(@o, "use lib \"" . ($d eq "" ? "." : $d) . "\";"); }
         return join("\n", @o);
     }
-    if ($m eq "integer") { P2S::Analyze::warn_at($c, $line, "use integer is dropped: write int(...) around divisions"); return ""; }
+    if ($m eq "integer") { $c->{"integer"} = 1; return ""; }      # gen_bin writes int(A / B)
     if ($m eq "autodie") { P2S::Analyze::warn_at($c, $line, "use autodie is dropped: open and the others do not throw by themselves"); return ""; }
     if ($m eq "bignum" || $m eq "bigint" || $m eq "bigrat") { P2S::Analyze::warn_at($c, $line, "use " . $m . " is dropped"); return ""; }
     if ($m eq "threads" || $m eq "English") { P2S::Analyze::warn_at($c, $line, "use " . $m . " is not converted"); return ""; }
     if ($m eq "Moose" || $m eq "Moo" || $m eq "Mouse") { P2S::Analyze::warn_at($c, $line, $m . " is not converted: write \"has rw str \$name;\" and \"extends\" by hand"); return ""; }
+    if ($m eq "Test") { if ($c->{"useseen"}->{"Test"}) { return ""; } $c->{"useseen"}->{"Test"} = 1; return "use Test;"; }
     if ($m eq "Test::More" || $m eq "Test::Simple") {
         my $l = $n->{"args"};
         my $t = "";
@@ -493,6 +564,7 @@ func note_globs($c, $n, $pkg, $loops) {
         my $l = $n->{"l"};
         if ($l->{"k"} eq "local") { $l = $l->{"e"}; }
         foreach my $f (@{glob_names($l, $pkg, $loops)}) {
+            if ($f =~ /^\Q$pkg\E::(\w+)$/ && $c->{"imp"}->{$1}) { next; }
             if ($f =~ /^(.*)::(\w+)$/ && $c->{"pkgs"}->{$1} || $f =~ /^main::/) { $c->{"globsubs"}->{$f} = 1; }
         }
     }
@@ -502,6 +574,9 @@ func note_globs($c, $n, $pkg, $loops) {
         if ($x->{"k"} eq "package" && !$x->{"body"}) { $p = $x->{"name"}; }
     }
 }
+
+# is *{"${class}::name"} taken for a name in this package?
+our $guess = 1;
 
 func glob_names($l, $pkg, $loops) {
     my @t;
@@ -519,7 +594,7 @@ func name_values($e, $pkg, $loops) {
     my $k = $e->{"k"};
     if ($k eq "paren" && $e->{"e"}) { return name_values($e->{"e"}, $pkg, $loops); }
     if ($k eq "bw" || $k eq "call") { return $e->{"name"} eq "__PACKAGE__" ? [$pkg] : []; }
-    if ($k eq "var") { return $e->{"sig"} eq "\$" ? $loops->{$e->{"name"}} // ($e->{"name"} =~ /^(?:class|pkg|package|caller)$/ ? [$pkg] : []) : []; }
+    if ($k eq "var") { return $e->{"sig"} eq "\$" ? $loops->{$e->{"name"}} // ($guess && $e->{"name"} =~ /^(?:class|pkg|package|caller)$/ ? [$pkg] : []) : []; }
     my @o = ("");
     my @parts;
     if ($k eq "str") { foreach my $p (@{$e->{"parts"} // []}) { push(@parts, $p->{"n"} ? name_values($p->{"n"}, $pkg, $loops) : [$p->{"t"}]); } }
@@ -604,7 +679,7 @@ func collect_pkgs($c, $kids) {
 }
 
 func convert($src, $file, $opt) {
-    $src =~ s/\r\n/\n/g;
+    $src = P2S::Source::prepare(P2S::Source::with_required($src, $file));
     my $dir = core::dirname($file);
     my $p = P2S::Parser::new_parser($src, $file, 1);
     $p->{"bad"} = [];
@@ -620,12 +695,22 @@ func convert($src, $file, $opt) {
     P2S::Analyze::own_package($tree->{"kids"});
     collect_pkgs($c, $tree->{"kids"});
     # Test::More's names stay the program's own when it defines them
+    if ($opt->{"loose"}) { $c->{"loose"} = 1; $c->{"sym"} = 1; }
+    $c->{"datafh"} = $opt->{"datafh"} // $c->{"loose"};     # other modules read this file's DATA
     P2S::Analyze::analyze($c, $tree);
     foreach my $f (keys(%{$c->{"subs"}})) { if ($f =~ /::(\w+)$/) { $c->{"methsubs"}->{$1} = 1; } }
     foreach my $v ("src") { }
     if ($src =~ /\$"\s*=|local\s+\$"/) { $c->{"listsep"} = 1; }
     if ($src =~ /__(?:DIE|WARN)__/) { $c->{"hooks"} = 1; }
+    $c->{"haspos"} = P2S::Source::code_only($src) =~ /\bpos\b\s*[(\$;]|\\G/ ? 1 : 0;
     while ($src =~ /\bgoto\s+(?!goto\b)([A-Za-z_]\w*)/g) { $c->{"gotos"}->{$1} = 1; }
+    $guess = $opt->{"symtab"} ? 0 : 1;
+    if ($opt->{"symtab"}) { $c->{"symtab"} = 1; }
+    foreach my $t (@{P2S::Source::glob_tails($src)}) { $c->{"dyntails"}->{$t} = 1; }
+    my $plain = P2S::Source::code_only($src);
+    # handles that are read as UTF-8
+    if ($plain =~ /:utf8|\bencoding\(\s*utf-?8/i || ($plain =~ /^\s*use\s+utf8\b/m && $src =~ /\n__(?:DATA|END)__\n/)) { $c->{"u8"} = 1; }
+    if ($plain =~ /^\s*use\s+open\b[^;]*utf-?8/mi) { $c->{"u8all"} = 1; }
     if ($src =~ /\bselect\b/) { $c->{"selects"} = 1; }
     if ($src =~ /\$\?/) { $c->{"childvar"} = 1; }
     while ($src =~ /[\$\@%](\w+)/g) { $c->{"vars"}->{$1} = 1; }
@@ -673,10 +758,17 @@ func assemble($c, $o, $tail) {
     foreach my $f (sort(keys(%{$c->{"fhs"}}))) { if (!$c->{"imp"}->{$f} && $f !~ /::/) { P2S::Gen::need_our($c, $c->{"fhpkg"} // "main", "\$", $f); } }
     foreach my $pk (sort(keys(%{$c->{"ourlist"}}))) { unshift(@{$decl{$pk}}, @{$c->{"ourlist"}->{$pk}}); }
     my $data = "";
+    if (defined($c->{"p"}->{"tail"}) && $c->{"datafh"} && !$c->{"module"} && !$c->{"fhs"}->{"DATA"} && $c->{"p"}->{"src"} =~ /\n__(?:DATA|END)__\n/) {
+        $c->{"fhs"}->{"DATA"} = 1;
+        P2S::Gen::need_our($c, "main", "\$", "DATA");
+        $decl{"main"} = [@{$c->{"ourlist"}->{"main"}}, @{$decl{"main"} // []}];
+    }
     if (defined($c->{"p"}->{"tail"}) && ($c->{"fhs"}->{"DATA"})) {
         my $tag = "END_OF_DATA";
         while (index($c->{"p"}->{"tail"}, $tag) >= 0) { $tag .= "_"; }
         $data = "\$DATA = core::open_str(<<'" . $tag . "', \"r\");\n" . $c->{"p"}->{"tail"} . ($c->{"p"}->{"tail"} =~ /\n$/ || $c->{"p"}->{"tail"} eq "" ? "" : "\n") . $tag . "\n";
+        if ($c->{"p"}->{"src"} =~ /^\s*use\s+utf8\b/m) { $data .= P2S::Gen::p5($c, "u8mark") . "(\$DATA, 1);\n"; }
+        if ($c->{"datafh"}) { $data .= P2S::Gen::p5($c, "sym_fh") . "(\"main::DATA\", \$DATA);\n"; }
         $data =~ s/\n/\x05/g;
         $data =~ s/\x05$/\n/;
     }
@@ -713,7 +805,24 @@ func assemble($c, $o, $tail) {
     foreach my $m (keys(%{$c->{"mods"}})) { if ($c->{"mods"}->{$m} ne "") { $anymods = 1; } }
     if ($anymods && !$c->{"module"}) { $uses .= "use lib \"lib\";\n"; }
     my $helpers = scalar(keys(%{$c->{"helpers"}})) > 0 ? 1 : 0;
-    if ($helpers && $anymods) { $uses .= "use P5;\n"; }
+    if ($c->{"symtab"}) {
+        my %by;
+        foreach my $f (sort(keys(%{$c->{"subs"}}))) { if ($f =~ /^(.*)::(\w+)$/ && $1 ne "" && $2 ne "AUTOLOAD" && $2 ne "DESTROY") { push(@{$by{$1}}, $2); } }
+        foreach my $q (keys(%{$c->{"pkgs"}})) { if (!$by{$q}) { $by{$q} = []; } }
+        P2S::Gen::p5($c, "subs");
+        $helpers = 1;
+        foreach my $q (sort(keys(%by))) {
+            my $sb = "\n\nBEGIN {\n    P5::subs(\"" . $q . "\"" . join("", map { ", \"" . $_ . "\", \\&" . $q . "::" . P2S::Gen::sub_word($c, $_) } @{$by{$q}}) . ");\n";
+            if ($c->{"parents"}->{$q}) { $sb .= "    P5::subs_parents(\"" . $q . "\", \"" . join("\", \"", @{$c->{"parents"}->{$q}}) . "\");\n"; }
+            my @ov = grep { $c->{"dyntails"}->{$_} } @{$by{$q}};
+            if (scalar(@ov)) { P2S::Gen::p5($c, "overridable"); $sb .= "    P5::overridable(\"" . $q . "\", \"" . join("\", \"", @ov) . "\");\n"; }
+            my $at = 0;
+            while ($at < scalar(@items) && ($items[$at]->{"pkg"} || $items[$at]->{"use"})) { $at++; }
+            splice(@items, $at, 0, { text => $sb . "}" });
+            if ($at <= $lastmain) { $lastmain++; }
+        }
+    }
+    if ($helpers && $anymods) { $uses .= "use P5;\n"; if ($c->{"tempobj"}) { $uses .= "use P5::Temp;\n"; } }
     # declarations go after the use lines that start a package's part
     my $cur = "main";
     my $done = {};
@@ -757,6 +866,7 @@ func assemble($c, $o, $tail) {
     $text =~ s/\s+$/\n/;
     # (pod that indentation moved)
     $text =~ s/\n[ \t]+\n(=[a-z])/\n\n${$1}/g;
+    if ($anymods) { $text .= P2S::Helpers::pick_tests($c->{"helpers"}); }
     if ($helpers && !$anymods) { $text .= "\n" . P2S::Helpers::pick($c->{"helpers"}); }
     return $text;
 }

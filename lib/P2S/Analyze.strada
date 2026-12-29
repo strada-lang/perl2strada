@@ -22,7 +22,22 @@ func warn_at($c, $line, $msg) {
 
 # ---- prep ----
 
+func plain_comments($s) {
+    # nothing is filled in in the comments of a /x pattern
+    my $out = "";
+    my $set = 0;
+    while ($s ne "") {
+        if ($s =~ /^(\\.|[^\\\[\]#]+)/s) { }
+        elsif ($set == 0 && $s =~ /^(#[^\n]*)/) { my $x = $1; $s = substr($s, length($x)); $x =~ s/[\$\@]//g; $out .= $x; next; }
+        else { my $x = substr($s, 0, 1); if ($x eq "[" && !$set) { $set = 1; if ($s =~ /^\[\^?\]/) { $x = $&; } } elsif ($x eq "]") { $set = 0; } $out .= $x; $s = substr($s, length($x)); next; }
+        $out .= $1;
+        $s = substr($s, length($1));
+    }
+    return $out;
+}
+
 func set_parts($c, $n, $field, $body, $mode, $delim, $line) {
+    if ($n->{"tok"} && ($n->{"tok"}->{"flags"} // "") =~ /x/ && $body =~ /#[^\n]*[\$\@]/) { $body = plain_comments($body); if ($field eq "parts") { $n->{"tok"}->{"body"} = $body; } }
     my $parts = P2S::Interp::split_text($c->{"p"}, $body, $mode, $delim, $line);
     $n->{$field} = $parts;
     foreach my $x (@{$parts}) {
@@ -180,6 +195,7 @@ func scope_sub($c, $s, $n, $named) {
         $n->{"full"} = $f;
         $n->{"pkg"} = $c->{"pkg"};
         $c->{"subs"}->{$f} = $n;
+        if ($f =~ /::(?:bool|str|int|num|scalar|array|hash|void|dynamic|char|byte|float|double|q|qq|qw|qr|m|s|y|tr)$/) { $c->{"typesubs"} = 1; }
     } else {
         $c->{"inanon"} = 1;
     }
@@ -258,6 +274,7 @@ func scope($c, $s, $n) {
         elsif ($f =~ /::/) { push(@{$c->{"calls"}->{$f}}, $n); }
         if ($n->{"block"}) { $n->{"block"}->{"info"} = { args => 0, up => $c->{"cur"} }; }
     }
+    if ($k eq "bw" && !$n->{"cls"} && $c->{"p"}->{"known"}->{$n->{"name"}}) { push(@{$c->{"calls"}->{$n->{"name"}}}, $n); }
     if ($k eq "sort") {
         # its $a and $b are not those of the function around it
         my $ab = $c->{"cur"}->{"ab"};
@@ -512,6 +529,7 @@ func plan_params($c, $n) {
     my @sites;
     foreach my $x (@{$c->{"calls"}->{$short} // []}, @{$nm eq $n->{"full"} ? [] : $c->{"calls"}->{$n->{"full"}} // []}) { push(@sites, count_args($x, 0)); }
     my $calls = scalar(@sites);
+    my $bare = scalar(grep { $_->[0] == 0 } @sites) ? 1 : 0;      # called with nothing at all
     foreach my $x (@{$c->{"mcalls"}->{$short} // []}) {
         my $cn = count_args($x, 1);
         # a method call that is short leaves the rest undef by itself
@@ -525,7 +543,19 @@ func plan_params($c, $n) {
     # callers this file does not show may pass less
     if (!$method && ($c->{"refd"}->{$short} || $c->{"refd"}->{$n->{"full"}} || $c->{"module"})) { $min = 0; }
     # undef passed on purpose is not the same as nothing passed: keep || and //
-    return { vars => \@v, drop => $lp->{"drop"}, min => $min, method => $method };
+    # the functions of a module are called from programs this cannot see: with
+    # less, or with more, than they look at
+    my $more = $c->{"loose"} && !$slurpy && !$method && substr($n->{"name"} // "_", 0, 1) ne "_" ? 1 : 0;
+    if ($c->{"loose"} && $method && $min > 1) { $min = 1; }
+    if ($c->{"loose"} && $method && !$bare) {
+        # it looks at whether it was called as a method
+        my $s = $v[0]->{"name"};
+        my $text = "";
+        my $ts = $c->{"p"}->{"toks"};
+        for (my $i = $n->{"a"}; $i <= $n->{"b"} && $i < $n->{"a"} + 60; $i++) { $text .= $ts->[$i]->{"t"} // ""; }
+        if ($text =~ /\bref\s*\(?\s*\$$s\b|\bdefined\s*\(?\s*\$$s\b|(?:if|unless)\s*\(\s*\$$s\s*(?:&&|\|\||and|or|\))/) { $bare = 1; }
+    }
+    return { vars => \@v, drop => $lp->{"drop"}, min => $min, method => $method, bare => $bare, more => $more };
 }
 
 # ---- everything ----
@@ -566,6 +596,8 @@ func analyze($c, $file) {
     $c->{"states"} = [];
     $c->{"top"} = $c->{"cur"};
     scope_file($c, $file->{"kids"}, new_scope(undef));
+    # ($a and $b as ordinary variables of the program)
+    if ($c->{"top"}->{"ab"}) { $c->{"implicit"}->{"main"}->{"\$a"} = 1; $c->{"implicit"}->{"main"}->{"\$b"} = 1; }
     file_names($c);
     foreach my $x (@{$file->{"kids"}}) { ctx($c, $x, "v"); }
     foreach my $f (sort(keys(%{$c->{"subs"}}))) {

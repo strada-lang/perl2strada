@@ -1,0 +1,120 @@
+# C2S::Tests - the distribution's own tests: under Perl, and converted.
+
+package C2S::Tests;
+
+use C2S::Dist;
+use P2S::Convert;
+use Parallel::Fork;
+
+func sq($s) { $s = "" . $s; $s =~ s/'/'\\''/g; return "'" . $s . "'"; }
+
+# Runs a command in DIR with a time limit; [exit status, output]
+func run_in($dir, $home, $cmd, $secs = 20) {
+    my $out = $home . "/out." . core::getpid();
+    my $rc = core::system("cd " . sq($dir) . " && HOME=" . sq($home) . " TMPDIR=" . sq($home) . " timeout -k 2 " . $secs . " " . $cmd . " > " . sq($out) . " 2>&1 < /dev/null");
+    my $t = core::slurp($out) // "";
+    core::unlink($out);
+    return [$rc >> 8, $t];
+}
+
+# { ok, bad, plan, skip, first } of TAP
+func tap($t) {
+    my $r = { ok => 0, bad => 0, plan => -1, skip => 0, first => "", warn => 0 };
+    my $in = 0;         # in the notes of a failed check
+    foreach my $l (split(/\n/, $t)) {
+        # a check that Perl prints a warning of its own: Strada has none of them
+        if ($in && $l =~ /^#.*(?:Use of uninitialized value|isn't numeric|used only once|redefined at)/) { $r->{"warn"}++; $in = 0; }
+        if ($l =~ /^(not )?ok\b/) { $in = ($1 // "") ne "" ? 1 : 0; }
+        if ($l =~ /^ok\b/) { $r->{"ok"}++; }
+        elsif ($l =~ /^not ok\b/) { if ($l =~ /#\s*TODO/i) { $r->{"ok"}++; } else { $r->{"bad"}++; if ($r->{"first"} eq "") { $r->{"first"} = $l; } } }
+        elsif ($l =~ /^1\.\.(\d+)(.*)/) { $r->{"plan"} = int($1); if ($2 =~ /#\s*skip/i) { $r->{"skip"} = 1; } }
+    }
+    return $r;
+}
+
+func verdict($run, $ref) {
+    # [PASS or why not, detail]
+    my $rc = $run->[0];
+    my $t = tap($run->[1]);
+    if ($rc == 124 || $rc == 137) { return ["TIMEOUT", ""]; }
+    if ($t->{"ok"} + $t->{"bad"} == 0 && $rc != 0) {
+        my @l = grep { $_ =~ /\S/ } split(/\n/, $run->[1]);
+        my @e = grep { $_ =~ /rror|cannot|not / } @l;
+        return ["ERROR", $e[0] // $l[0] // "exit status " . $rc];
+    }
+    if ($t->{"bad"} > 0 && $t->{"bad"} == $t->{"warn"} && $t->{"ok"} + $t->{"bad"} == $ref->{"ok"}) { return ["WARNINGS", $t->{"bad"} . " of " . $ref->{"ok"} . " checks expect a warning that only Perl gives"]; }
+    if ($t->{"bad"} > 0) { return ["FAIL", $t->{"bad"} . " of " . ($t->{"ok"} + $t->{"bad"}) . ": " . $t->{"first"}]; }
+    if ($t->{"ok"} != $ref->{"ok"} || $rc != 0) {
+        my @l = grep { $_ =~ /\S/ && $_ !~ /^(?:ok|#|1\.\.|\s)/ } split(/\n/, $run->[1]);
+        return ["STOPPED", "after " . $t->{"ok"} . " of " . $ref->{"ok"} . (scalar(@l) ? ": " . $l[-1] : "")];
+    }
+    return ["PASS", $t->{"ok"}];
+}
+
+func one($job) {
+    my $f = $job->{"file"};
+    my $o = $job->{"opt"};
+    my $d = $o->{"dist"};
+    my $to = $o->{"to"};
+    my $r = { file => $f, perl => "", vm => "", compiled => "", detail => "", tests => 0 };
+    my $p = run_in($d->{"dir"}, $o->{"home"}, sq($o->{"perl"}) . join("", map { " -I" . sq($_) } ("lib", "t/lib", ".", @{$o->{"perldirs"}})) . " " . sq($f));
+    my $ref = tap($p->[1]);
+    if ($ref->{"skip"} || ($p->[0] == 0 && $ref->{"ok"} == 0)) { $r->{"perl"} = "SKIP"; return $r; }
+    if ($p->[0] != 0 || $ref->{"bad"} > 0) {
+        $r->{"perl"} = "FAIL";
+        my @l = grep { $_ =~ /\S/ } split(/\n/, $p->[1]);
+        $r->{"detail"} = $l[0] // "";
+        return $r;
+    }
+    $r->{"perl"} = "PASS";
+    $r->{"tests"} = $ref->{"ok"};
+    my $x;
+    my $rel = $f;
+    $rel =~ s/\.t$/.strada/;
+    try { $x = P2S::Convert::convert(core::slurp($d->{"dir"} . "/" . $f), $d->{"dir"} . "/" . $f, { dirs => $o->{"srcdirs"}, module => 0, datafh => scalar(grep { $_ =~ /^t\/.*\.pm$/ } @{$d->{"files"}}) ? 1 : 0, symtab => $d->{"dynamic"} }); }
+    catch ($e) { $r->{"vm"} = "PARSE"; $r->{"compiled"} = "PARSE"; $r->{"detail"} = "" . $e; chomp($r->{"detail"}); return $r; }
+    my $s = $to . "/" . $rel;
+    C2S::Dist::make_dir(core::dirname($s));
+    core::spew($s, $x->{"text"});
+    my $L = join("", map { " -L " . sq($_) } @{$o->{"libdirs"}});
+    # (in the original's directory: tests read files beside them)
+    my $v = verdict(run_in($d->{"dir"}, $o->{"home"}, sq($o->{"interp"}) . $L . " " . sq($s)), $ref);
+    $r->{"vm"} = $v->[0];
+    $r->{"detail"} = $v->[1];
+    if ($o->{"strada"} ne "") {
+        my $exe = $o->{"home"} . "/exe." . core::getpid();
+        my $b = run_in($d->{"dir"}, $o->{"home"}, sq($o->{"strada"}) . " -O0" . $L . " -o " . sq($exe) . " " . sq($s), 120);
+        my $w = $b->[0] != 0 ? ["ERROR", (grep { $_ =~ /rror|cannot/ } split(/\n/, $b->[1]))[0] // "the build failed"] : verdict(run_in($d->{"dir"}, $o->{"home"}, sq($exe)), $ref);
+        core::unlink($exe);
+        $r->{"compiled"} = $w->[0];
+        if ($v->[0] eq "PASS" && $w->[0] ne "PASS") { $r->{"detail"} = "compiled: " . $w->[1]; }
+    }
+    if ($r->{"detail"} =~ /^\d+$/) { $r->{"detail"} = ""; }
+    $r->{"detail"} =~ s/\Q$to\E\///g;
+    return $r;
+}
+
+func helper_modules($opt) {
+    # t/lib/*.pm that the tests use
+    my $d = $opt->{"dist"};
+    foreach my $f (@{$d->{"files"}}) {
+        if ($f !~ /^t\/(?:lib\/)?(.+)\.pm$/) { next; }
+        my $rel = $1;
+        try {
+            my $x = P2S::Convert::convert(core::slurp($d->{"dir"} . "/" . $f), $d->{"dir"} . "/" . $f, { dirs => $opt->{"srcdirs"}, module => 1, loose => 1, symtab => $d->{"dynamic"} });
+            my $s = $opt->{"to"} . "/t/lib/" . $rel . ".strada";
+            C2S::Dist::make_dir(core::dirname($s));
+            core::spew($s, $x->{"text"});
+        } catch ($e) { }
+    }
+}
+
+# opt: dist, to, home, perl, interp, strada ("" = VM only), perldirs, srcdirs, libdirs, jobs
+func run_all($opt) {
+    my @t = grep { $_ =~ /^t\/.*\.t$/ && $_ !~ /(?:^|\/)(?:pod|00-report|release-|author-|kwalitee|critic|manifest)/i } @{$opt->{"dist"}->{"files"}};
+    if (!scalar(@t)) { @t = grep { $_ =~ /^test\.pl$/ } @{$opt->{"dist"}->{"files"}}; }
+    helper_modules($opt);
+    my @jobs = map { { file => $_, opt => $opt } } @t;
+    if (!scalar(@jobs)) { return []; }
+    return [Parallel::Fork::map(func ($j) { return one($j); }, \@jobs, $opt->{"jobs"})];
+}

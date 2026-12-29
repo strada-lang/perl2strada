@@ -1,0 +1,170 @@
+# C2S::Dist - a CPAN distribution: finding it, unpacking it, reading what it
+# says about itself.
+
+package C2S::Dist;
+
+use HTTP::Tiny;
+use IO::Socket::SSL;
+use JSON;
+use YAML;
+use Archive::Tar;
+use Digest::SHA;
+
+our $cache = "";
+
+func cache_dir() {
+    if ($cache eq "") {
+        my $x = core::getenv("XDG_CACHE_HOME") // "";
+        $cache = ($x ne "" ? $x : (core::getenv("HOME") // "/tmp") . "/.cache") . "/cpan2strada";
+    }
+    make_dir($cache);
+    return $cache;
+}
+
+func make_dir($d) {
+    if ($d eq "" || -d $d) { return; }
+    make_dir(core::dirname($d));
+    core::mkdir($d, 0777);
+}
+
+func fetch($url) {
+    my $h = HTTP::Tiny->new("agent", "cpan2strada", "timeout", 60);
+    my $r = $h->get($url);
+    if (!$r->{"success"}) { die($url . ": " . $r->{"status"} . " " . ($r->{"status"} == 599 ? $r->{"content"} : $r->{"reason"}) . "\n"); }
+    return $r->{"content"};
+}
+
+# The directory of the unpacked distribution that has MODULE.
+func get($module) {
+    if ($module !~ /^\w+(?:::\w+)*$/) { die("not a module name: " . $module . "\n"); }
+    my $idx = cache_dir() . "/index";
+    make_dir($idx);
+    my $f = $idx . "/" . $module . ".json";
+    my $t = -f $f && core::time() - core::file_mtime($f) < 86400 ? core::slurp($f) : undef;
+    if (!defined($t)) {
+        $t = fetch("https://fastapi.metacpan.org/v1/download_url/" . $module);
+        core::spew($f, $t);
+    }
+    my $i = JSON::decode($t);
+    my $url = $i->{"download_url"} // "";
+    if ($url !~ /^https:\/\/cpan\.metacpan\.org\/.*\/([\w.+-]+)\.(?:tar\.gz|tgz)$/) { die($module . ": no .tar.gz to download (" . $url . ")\n"); }
+    my $name = $1;
+    if ($name =~ /^perl-5/) { die($module . " is part of Perl itself\n"); }
+    my $src = cache_dir() . "/src";
+    make_dir($src);
+    my $dir = $src . "/" . $name;
+    if (-d $dir) { return $dir; }
+    my $data = fetch($url);
+    my $sum = Digest::SHA::sha256_hex($data);
+    if ($sum ne ($i->{"checksum_sha256"} // "")) { die($url . ": the checksum is wrong\n"); }
+    unpack_tar($data, $dir);
+    return $dir;
+}
+
+# Files only, and only below DIR.
+func unpack_tar($data, $dir) {
+    my $tmp = $dir . "." . core::getpid() . ".tmp";
+    make_dir($tmp);
+    my $gz = $tmp . "/.archive.tar.gz";
+    core::spew($gz, $data);
+    my $tar = Archive::Tar->new();
+    if (!$tar->read($gz)) { die($dir . ": cannot read the archive: " . $tar->error() . "\n"); }
+    core::unlink($gz);
+    foreach my $e ($tar->get_files()) {
+        if (!$e->is_file()) { next; }
+        my $p = $e->full_path();
+        $p =~ s/^\.\///;
+        if ($p =~ /^\// || $p =~ /(?:^|\/)\.\.(?:\/|$)/ || $p =~ /[\x00-\x1f]/) { die($dir . ": the archive has a file outside its directory: " . $p . "\n"); }
+        if (!($p =~ s/^[^\/]+\///)) { next; }
+        my $to = $tmp . "/" . $p;
+        make_dir(core::dirname($to));
+        core::spew($to, $e->get_content() // "");
+    }
+    if (!core::rename($tmp, $dir) && !-d $dir) { die("cannot write " . $dir . "\n"); }
+}
+
+func files($dir, $rel = "") {
+    # every file below DIR, as paths relative to it
+    my @o;
+    my $dh = core::opendir($dir . ($rel ne "" ? "/" . $rel : ""));
+    if (!defined($dh)) { return @o; }
+    my @n;
+    while (defined(my $x = core::readdir_next($dh))) { push(@n, $x); }
+    core::closedir($dh);
+    foreach my $x (sort(@n)) {
+        if ($x =~ /^\.\.?$/) { next; }
+        my $r = $rel ne "" ? $rel . "/" . $x : $x;
+        if (-d $dir . "/" . $r) { push(@o, files($dir, $r)); } else { push(@o, $r); }
+    }
+    return @o;
+}
+
+my %LICENSE = ("perl_5" => "Artistic-1.0-Perl OR GPL-1.0-or-later", "perl" => "Artistic-1.0-Perl OR GPL-1.0-or-later", "mit" => "MIT", "apache_2_0" => "Apache-2.0", "apache" => "Apache-2.0",
+    "bsd" => "BSD-3-Clause", "freebsd" => "BSD-2-Clause", "artistic_2" => "Artistic-2.0", "artistic_1" => "Artistic-1.0", "gpl_1" => "GPL-1.0-only", "gpl_2" => "GPL-2.0-only",
+    "gpl_3" => "GPL-3.0-only", "lgpl_2_1" => "LGPL-2.1-only", "lgpl_3_0" => "LGPL-3.0-only", "agpl_3" => "AGPL-3.0-only", "mozilla_1_1" => "MPL-1.1", "zlib" => "Zlib", "unrestricted" => "LicenseRef-unrestricted", "public_domain" => "LicenseRef-public-domain");
+
+# { name, version, abstract, authors, license, runtime, test, files, modules, xs }
+func info($dir) {
+    my $m = {};
+    try {
+        if (-f $dir . "/META.json") { $m = JSON::decode(core::slurp($dir . "/META.json")); }
+        elsif (-f $dir . "/META.yml") { $m = YAML::Load(core::slurp($dir . "/META.yml")); }
+    } catch ($e) { $m = {}; }
+    my $base = core::basename($dir);
+    my $name = ref($m) eq "HASH" ? $m->{"name"} // "" : "";
+    if (ref($m) ne "HASH") { $m = {}; }
+    if ($name eq "") { $name = $base; $name =~ s/-v?\d[\d._]*$//; }
+    my $ver = "" . ($m->{"version"} // "");
+    if ($ver eq "" && $base =~ /-v?(\d[\d._]*)$/) { $ver = $1; }
+    my @lic = ref($m->{"license"}) eq "ARRAY" ? @{$m->{"license"}} : ($m->{"license"} // "");
+    my @au = ref($m->{"author"}) eq "ARRAY" ? @{$m->{"author"}} : ($m->{"author"} // "");
+    my %run;
+    my %test;
+    if (ref($m->{"prereqs"}) eq "HASH") {
+        %run = %{$m->{"prereqs"}->{"runtime"}->{"requires"} // {}};
+        %test = %{$m->{"prereqs"}->{"test"}->{"requires"} // {}};
+    } else {
+        %run = %{$m->{"requires"} // {}};
+        %test = %{$m->{"build_requires"} // {}};
+    }
+    delete($run{"perl"});
+    delete($test{"perl"});
+    my @f = files($dir);
+    my @mods;
+    my @xs = grep { $_ =~ /\.xs$/ } @f;
+    my $haslib = scalar(grep { $_ =~ /^lib\/.*\.pm$/ } @f);
+    foreach my $x (@f) {
+        if ($haslib) {
+            if ($x =~ /^lib\/(.+)\.pm$/) { my $n = $1; $n =~ s/\//::/g; push(@mods, { name => $n, path => $dir . "/" . $x }); }
+        } elsif ($x =~ /^([^\/]+)\.pm$/) {
+            # an old layout: Foo.pm at the top holds the package it names first
+            my $t = core::slurp($dir . "/" . $x);
+            if ($t =~ /^\s*package\s+([\w:]+)/m) { push(@mods, { name => $1, path => $dir . "/" . $x }); }
+        }
+    }
+    return { dir => $dir, name => $name, version => $ver, abstract => $m->{"abstract"} // "", authors => [grep { $_ ne "" } @au], license => join(" OR ", map { $LICENSE{$_} // $_; } grep { $_ ne "" && $_ ne "unknown" } @lic),
+        runtime => \%run, test => \%test, files => \@f, modules => \@mods, xs => \@xs, haslib => $haslib ? 1 : 0 };
+}
+
+# { PACKAGE => [function names] } of the .xs files
+func xs_functions($d) {
+    my %o;
+    foreach my $f (@{$d->{"xs"}}) {
+        my $pkg = "";
+        my $pre = "";
+        my $last = "";
+        foreach my $l (split(/\n/, core::slurp($d->{"dir"} . "/" . $f))) {
+            if ($l =~ /^MODULE\s*=\s*([\w:]+)(?:\s+PACKAGE\s*=\s*([\w:]+))?(?:\s+PREFIX\s*=\s*(\w+))?/) { $pkg = $2 // $1; $pre = $3 // ""; $last = ""; next; }
+            if ($pkg eq "") { next; }
+            if ($l =~ /^(?:[\w\s*]+\s)?(\w+)\s*\([^;{]*\)?\s*$/ && $l !~ /^\s/ && ($last =~ /^[A-Za-z_][\w\s*:]*$/ || $l =~ /^\w[\w\s*]*\s[*]?\w+\s*\(/)) {
+                my $n = $1;
+                if ($pre ne "" && index($n, $pre) == 0) { $n = substr($n, length($pre)); }
+                if ($n !~ /^[A-Z]+$/ || $n =~ /^(?:DESTROY|TIE)/) { push(@{$o{$pkg}}, $n); }
+            }
+            elsif ($l =~ /^\s+([\w:]+)\s*=\s*\d+\s*$/) { my $n = $1; if ($n =~ s/^(.*)::(\w+)$/$2/) { my $q = $1; push(@{$o{$q}}, $n); } else { push(@{$o{$pkg}}, $n); } }
+            $last = $l;
+        }
+    }
+    foreach my $k (keys(%o)) { my %s; $o{$k} = [grep { !$s{$_}++ } @{$o{$k}}]; }
+    return \%o;
+}

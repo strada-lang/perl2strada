@@ -1,0 +1,240 @@
+#!/usr/bin/env strada
+# cpan2strada - turns CPAN distributions into Strada packages.
+
+use lib "lib";
+use C2S::Dist;
+use C2S::Build;
+use C2S::Tests;
+use P2S::Convert;
+use Parallel::Fork;
+
+package main;
+
+func usage($code) {
+    my $t = <<'USAGE';
+usage: cpan2strada [options] MODULE|DIRECTORY... -d DIR
+
+Downloads the CPAN distribution that has MODULE (or takes the unpacked one in
+DIRECTORY), converts it and the CPAN modules it needs, runs its tests, and
+writes one pacco package for each distribution to DIR.
+
+  -d DIR           where the packages go
+  --no-deps        do not convert the modules it needs
+  --no-tests       run nothing: only convert and check that it compiles
+  --vm             run the converted tests in the VM only (faster)
+  --force          also when Strada has the module itself
+  --strada PATH    the Strada compiler (default: strada)
+  --interp PATH    the VM (default: strada-interp)
+  --perl PATH      Perl, which runs the original tests (default: perl)
+  --jobs N         tests at the same time (default: one for each core)
+  -h, --help       this text
+
+The tests are programs from CPAN and run on this computer, first with Perl and
+then converted. Use --no-tests for code you do not trust.
+
+Exit status: 0 when every distribution compiles and every test that passes in
+Perl passes converted, 1 when not, 2 for a mistake in the command.
+USAGE
+    if ($code) { print(STDERR, $t); } else { print($t); }
+    exit($code);
+}
+
+our %opt;
+our %done;    # distribution name => { dist, to, res, ... }
+our %where;   # module => distribution name, or "" (Strada has it), or "!why"
+
+func find_dist($m) {
+    if ($m =~ /^[.\/~]|\// || -d $m && $m !~ /::/) {
+        my $p = core::realpath($m);
+        if (!defined($p) || !-d $p) { die($m . ": no such directory\n"); }
+        return $p;
+    }
+    return C2S::Dist::get($m);
+}
+
+# Converts the distribution of module $m; returns its name, "" when Strada has it
+func convert_module($m, $top) {
+    if (exists($where{$m})) { return $where{$m}; }
+    # (tools that build a distribution, not part of what it does)
+    if (P2S::Convert::is_pragma($m) || (!$top && $m =~ /^(?:Test::Harness|TAP::|ExtUtils::|Module::(?:Build|Install))/)) { return ""; }
+    my $h = C2S::Build::strada_has($m);
+    if ($h ne "" && !($top && $opt{"force"})) {
+        if ($top) { say($m . ": Strada has this: use " . $h . " (--force converts it all the same)"); }
+        $where{$m} = $h eq $m ? "" : "!use Strada's " . $h;
+        return $where{$m};
+    }
+    my $dir;
+    try { $dir = find_dist($m); }
+    catch ($e) { my $t = "" . $e; chomp($t); $where{$m} = "!" . $t; if ($top) { say(STDERR, "cpan2strada: " . $t); } return $where{$m}; }
+    my $d = C2S::Dist::info($dir);
+    my $n = $d->{"name"};
+    $where{$m} = $n;
+    if ($done{$n}) { return $n; }
+    my $tw = C2S::Build::twin($m);
+    if ($tw ne "" && scalar(@{$d->{"xs"}}) && !$opt{"force"}) {
+        say($m . " is written in C: converting " . $tw . " in its place");
+        $where{$m} = convert_module($tw, $top);
+        return $where{$m};
+    }
+    if (!scalar(@{$d->{"modules"}})) { $where{$m} = "!" . $n . " has no Perl modules"; if ($top) { say(STDERR, "cpan2strada: " . $n . " has no Perl modules"); } return $where{$m}; }
+    foreach my $x (@{$d->{"modules"}}) { if (!exists($where{$x->{"name"}})) { $where{$x->{"name"}} = $n; } }
+    my $w = { dist => $d, to => $opt{"dir"} . "/" . C2S::Build::pkg_name($n), deps => {}, missing => {}, top => $top };
+    $done{$n} = $w;
+    foreach my $x (sort(keys(%{$d->{"runtime"}}))) {
+        if (!$opt{"deps"}) { next; }
+        my $r = convert_module($x, 0);
+        if ($r =~ /^!(.*)/) { $w->{"missing"}->{$x} = $1; }
+        elsif ($r ne "" && $r ne $n) { $w->{"deps"}->{$r} = 1; }
+    }
+    build($w);
+    return $n;
+}
+
+func all_deps($n, $seen) {
+    if ($seen->{$n}) { return; }
+    $seen->{$n} = 1;
+    foreach my $x (keys(%{$done{$n}->{"deps"}})) { all_deps($x, $seen); }
+}
+
+func lib_of($d) { return $d->{"haslib"} ? $d->{"dir"} . "/lib" : $d->{"dir"}; }
+
+func build($w) {
+    my $d = $w->{"dist"};
+    my $to = $w->{"to"};
+    say("== " . $d->{"name"} . " " . $d->{"version"} . (scalar(@{$d->{"xs"}}) ? "  (has C code)" : ""));
+    if (-d $to) {
+        my $old = core::slurp($to . "/pacco.toml") // "";
+        if ($old !~ /^# made by cpan2strada/) { die($to . " exists and was not made by cpan2strada\n"); }
+        clear_dir($to . "/lib");
+        clear_dir($to . "/t");
+    }
+    C2S::Dist::make_dir($to . "/lib");
+    my %s;
+    all_deps($d->{"name"}, \%s);
+    delete($s{$d->{"name"}});
+    my @dep = sort(keys(%s));
+    my @src = map { lib_of($done{$_}->{"dist"}) } @dep;
+    my $r = C2S::Build::modules($d, $to, \@src);
+    $w->{"res"} = $r;
+    my %pd;
+    foreach my $x (keys(%{$w->{"deps"}})) { $pd{C2S::Build::pkg_name($x)} = C2S::Build::pkg_version($done{$x}->{"dist"}->{"version"}); }
+    C2S::Build::write_meta($d, $to, \%pd, $r->{"helpers"});
+    my @libs = ($to . "/lib", map { $done{$_}->{"to"} . "/lib" } @dep);
+    push(@libs, $opt{"dir"} . "/perl5-compat/lib");
+    $w->{"libs"} = \@libs;
+    # does each module compile?
+    my @m = grep { !$r->{"failed"}->{$_} } map { $_->{"name"} } @{$d->{"modules"}};
+    my $home = $opt{"home"};
+    my $sh = $opt{"interp"};
+    my @chk = Parallel::Fork::map(func ($m) {
+        my $f = $home . "/chk." . core::getpid() . ".strada";
+        core::spew($f, "use " . $m . ";\nfunc main() int { return 0; }\n");
+        my $x = C2S::Tests::run_in($to, $home, C2S::Tests::sq($opt{"strada"}) . " --check" . join("", map { " -L " . C2S::Tests::sq($_) } @libs) . " " . C2S::Tests::sq($f), 60);
+        core::unlink($f);
+        if ($x->[0] == 0) { return ""; }
+        my @l = grep { $_ =~ /rror:|:\d+:\d+: / } split(/\n/, $x->[1]);
+        my $e = $l[0] // (split(/\n/, $x->[1]))[0] // "does not compile";
+        $e =~ s/^\Q$to\E\///;
+        return $e;
+    }, \@m, $opt{"jobs"});
+    $w->{"check"} = {};
+    for (my $i = 0; $i < scalar(@m); $i++) { if ($chk[$i] ne "") { $w->{"check"}->{$m[$i]} = $chk[$i]; } }
+    my $bad = scalar(keys(%{$w->{"check"}})) + scalar(keys(%{$r->{"failed"}}));
+    say("   modules: " . (scalar(@{$d->{"modules"}}) - $bad) . " of " . scalar(@{$d->{"modules"}}) . " compile");
+    if ($opt{"tests"} && ($w->{"top"} || $opt{"deptests"})) {
+        $w->{"tests"} = C2S::Tests::run_all({ dist => $d, to => $to, home => $home, perl => $opt{"perl"}, interp => $opt{"interp"}, strada => $opt{"vmonly"} ? "" : $opt{"strada"},
+            perldirs => \@src, srcdirs => [lib_of($d), $d->{"dir"} . "/t/lib", $d->{"dir"} . "/t", @src], libdirs => [@libs, $to . "/t/lib"], jobs => $opt{"jobs"} });
+        my $p = scalar(grep { $_->{"perl"} eq "PASS" } @{$w->{"tests"}});
+        my $g = scalar(grep { good($_) } @{$w->{"tests"}});
+        my $o = scalar(grep { !good($_) && only_warnings($_) } @{$w->{"tests"}});
+        say("   tests:   " . $g . " of " . $p . " that pass in Perl here" . ($o ? ", " . $o . " more except for checks of Perl's own warnings" : ""));
+    }
+    report($w);
+}
+
+func good($t) { return $t->{"perl"} eq "PASS" && $t->{"vm"} eq "PASS" && ($opt{"vmonly"} || $t->{"compiled"} eq "PASS") ? 1 : 0; }
+
+func only_warnings($t) { return $t->{"perl"} eq "PASS" && $t->{"vm"} =~ /^(?:PASS|WARNINGS)$/ && ($opt{"vmonly"} || $t->{"compiled"} =~ /^(?:PASS|WARNINGS)$/) ? 1 : 0; }
+
+func clear_dir($d) {
+    if (!-d $d) { return; }
+    foreach my $f (C2S::Dist::files($d)) { if ($f =~ /\.strada$/) { core::unlink($d . "/" . $f); } }
+}
+
+func report($w) {
+    my $d = $w->{"dist"};
+    my $r = $w->{"res"};
+    my $t = "# How the conversion of " . $d->{"name"} . " " . $d->{"version"} . " went\n\n";
+    my $bad = scalar(keys(%{$w->{"check"}})) + scalar(keys(%{$r->{"failed"}}));
+    $t .= (scalar(@{$d->{"modules"}}) - $bad) . " of " . scalar(@{$d->{"modules"}}) . " modules compile.\n";
+    if ($w->{"tests"}) { $t .= scalar(grep { good($_) } @{$w->{"tests"}}) . " of the " . scalar(grep { $_->{"perl"} eq "PASS" } @{$w->{"tests"}}) . " test files that pass in Perl pass converted.\n"; }
+    else { $t .= "The tests were not run.\n"; }
+    if ($bad) {
+        $t .= "\n## Modules that do not compile\n\n";
+        foreach my $m (sort(keys(%{$r->{"failed"}}))) { $t .= "- `" . $m . "`: " . $r->{"failed"}->{$m} . "\n"; }
+        foreach my $m (sort(keys(%{$w->{"check"}}))) { $t .= "- `" . $m . "`: " . $w->{"check"}->{$m} . "\n"; }
+    }
+    if (scalar(keys(%{$w->{"missing"}}))) {
+        $t .= "\n## Modules it needs that are not there\n\n";
+        foreach my $m (sort(keys(%{$w->{"missing"}}))) { $t .= "- `" . $m . "`: " . $w->{"missing"}->{$m} . "\n"; }
+    }
+    if (scalar(keys(%{$r->{"stubs"}}))) {
+        $t .= "\n## Functions written in C\n\nThey throw an error when they are called.\n\n";
+        foreach my $m (sort(keys(%{$r->{"stubs"}}))) { $t .= "- `" . $m . "`: " . join(", ", @{$r->{"stubs"}->{$m}}) . "\n"; }
+    }
+    if ($w->{"tests"}) {
+        my @b = grep { $_->{"perl"} eq "PASS" && !good($_) } @{$w->{"tests"}};
+        if (scalar(@b)) {
+            $t .= "\n## Tests that pass in Perl and not converted\n\n| test | VM | compiled | |\n|---|---|---|---|\n";
+            foreach my $x (@b) { my $q = substr($x->{"detail"} // "", 0, 200); $q =~ s/\|/\\|/g; $t .= "| " . $x->{"file"} . " | " . $x->{"vm"} . " | " . $x->{"compiled"} . " | " . $q . " |\n"; }
+        }
+        my @p = grep { $_->{"perl"} ne "PASS" } @{$w->{"tests"}};
+        if (scalar(@p)) { $t .= "\n## Tests that were not compared\n\nPerl skips them or fails here, often because a module for tests is missing.\n\n"; foreach my $x (@p) { $t .= "- " . $x->{"file"} . ": " . $x->{"perl"} . ($x->{"detail"} ne "" ? ", " . substr($x->{"detail"}, 0, 160) : "") . "\n"; } }
+    }
+    if (scalar(keys(%{$r->{"notes"}}))) {
+        $t .= "\n## Places to look at\n\nLines are those of the Perl files.\n";
+        foreach my $m (sort(keys(%{$r->{"notes"}}))) { $t .= "\n### " . $m . "\n\n"; foreach my $n (@{$r->{"notes"}->{$m}}) { $t .= "- " . $n->{"line"} . ": " . $n->{"msg"} . "\n"; } }
+    }
+    core::spew($w->{"to"} . "/CONVERSION.md", $t);
+}
+
+func main() int {
+    %opt = (dir => "", deps => 1, tests => 1, vmonly => 0, force => 0, strada => "strada", interp => "strada-interp", perl => "perl", jobs => core::nproc(), deptests => 0);
+    my @m;
+    my @args = @ARGV;
+    while (scalar(@args)) {
+        my $a = shift(@args);
+        if ($a eq "-h" || $a eq "--help") { usage(0); }
+        elsif ($a eq "--no-deps") { $opt{"deps"} = 0; }
+        elsif ($a eq "--no-tests") { $opt{"tests"} = 0; }
+        elsif ($a eq "--vm") { $opt{"vmonly"} = 1; }
+        elsif ($a eq "--force") { $opt{"force"} = 1; }
+        elsif ($a =~ /^(?:-d|--(strada|interp|perl|jobs))$/) {
+            my $k = $1 // "dir";
+            if (!scalar(@args)) { usage(2); }
+            $opt{$k} = shift(@args);
+        }
+        elsif ($a =~ /^-/) { say(STDERR, "cpan2strada: unknown option " . $a); usage(2); }
+        else { push(@m, $a); }
+    }
+    if (!scalar(@m) || $opt{"dir"} eq "" || $opt{"jobs"} !~ /^[1-9]\d*$/) { usage(2); }
+    C2S::Dist::make_dir($opt{"dir"});
+    $opt{"dir"} = core::realpath($opt{"dir"});
+    foreach my $k ("strada", "interp", "perl") { if ($opt{$k} =~ /\//) { $opt{$k} = core::realpath($opt{$k}) // $opt{$k}; } }
+    $opt{"home"} = core::mkdtemp("/tmp/cpan2strada.XXXXXX");
+    C2S::Build::write_helpers($opt{"dir"});
+    my $st = 0;
+    foreach my $x (@m) {
+        my $n;
+        try { $n = convert_module($x, 1); }
+        catch ($e) { my $t = "" . $e; chomp($t); say(STDERR, "cpan2strada: " . $x . ": " . $t); $st = 1; next; }
+        if ($n =~ /^!/) { if ($n !~ /^!use /) { $st = 1; } next; }
+        if ($n eq "") { next; }
+        my $w = $done{$n};
+        if (scalar(keys(%{$w->{"check"}})) || scalar(keys(%{$w->{"res"}->{"failed"}}))) { $st = 1; }
+        if ($w->{"tests"} && scalar(grep { $_->{"perl"} eq "PASS" && !good($_) } @{$w->{"tests"}})) { $st = 1; }
+        say("   see " . $w->{"to"} . "/CONVERSION.md");
+    }
+    core::system_argv("rm", ["rm", "-rf", $opt{"home"}]);
+    return $st;
+}

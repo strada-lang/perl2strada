@@ -37,11 +37,11 @@ my %UNARY = map { $_ => 1 } qw(defined ref scalar lc uc lcfirst ucfirst length c
     rand srand quotemeta chomp chop chdir rmdir readlink shift pop keys values each delete exists undef caller
     localtime gmtime sleep exit umask close closedir readdir rewinddir fileno eof tell lock require stat lstat
     chroot alarm fc readline getpwnam getpwuid getgrnam getgrgid gethostbyname study pos untie tied getc);
-my %NULLARY = map { $_ => 1 } qw(time times wait wantarray fork getppid __FILE__ __LINE__ __PACKAGE__ __SUB__ break);
+my %NULLARY = map { $_ => 1 } qw(time times wait wantarray fork getppid getlogin __FILE__ __LINE__ __PACKAGE__ __SUB__ break);
 my %LISTOP = map { $_ => 1 } qw(print printf say push unshift splice join split sprintf die warn return reverse unlink open
     opendir mkdir rename link symlink chmod chown utime kill system exec pack unpack index rindex substr atan2 bless
     binmode seek read sysread syswrite sysopen sysseek truncate waitpid select tie vec sprintf crypt flock printf local
-    fcntl ioctl pipe socket connect bind listen accept shutdown send recv setsockopt getsockopt formline glob dump
+    fcntl ioctl pipe socket connect bind listen accept shutdown send recv setsockopt getsockopt formline glob
     map grep sort seekdir telldir);
 
 func new_parser($src, $file, $line) {
@@ -323,7 +323,7 @@ func lex_word($p, $term, $i) {
         if ($OPWORD{$w}) { $p->{"pos"} = $i + length($w); return { k => "w", t => $w, fat => fat_follows($p, $p->{"pos"}) }; }
     }
     my $n = read_name($p, $i);
-    if ($n =~ /^CORE::([a-z]+)$/ && is_builtin($1)) { my $b = $1; $p->{"pos"} = $i + length($n); return { k => "w", t => $b, fat => 0 }; }
+    if ($n =~ /^CORE::([a-z]+)$/ && is_builtin($1)) { my $b = $1; $p->{"pos"} = $i + length($n); return { k => "w", t => $b, fat => 0, full => length($n) }; }
     if ($term && $QUOTE{$n} && !$p->{"noq"} && !fat_follows($p, $i + length($n))) {
         my $j = $i + length($n);
         my $sp = 0;
@@ -508,7 +508,7 @@ func end_statement($p) {
 }
 
 func next_char_after_word($p, $t) {
-    my $i = $t->{"p0"} + length($t->{"t"});
+    my $i = $t->{"p0"} + ($t->{"full"} // length($t->{"t"}));
     while (at($p, $i) =~ /^\s/) { $i++; }
     return at($p, $i) . at($p, $i + 1);
 }
@@ -891,7 +891,7 @@ func parse_expr($p, $min) {
                 if ($c->{"k"} ne "o" || ($c->{"t"} ne "," && $c->{"t"} ne "=>")) { last; }
                 my $ct = take($p, 0);
                 my $n = peek($p, 1);
-                if (ends_term($n)) { last; }
+                if (ends_term($n)) { if ($ct->{"t"} eq "=>") { $ct->{"t"} = ","; $items[-1]->{"fatq"} = 1; } last; }
                 if ($n->{"t"} eq "," || $n->{"t"} eq "=>") { $ct->{"t"} = ""; next; }
                 push(@items, parse_expr($p, 7));
             }
@@ -1082,13 +1082,15 @@ func parse_postfix($p) {
             my $args = undef;
             my $paren = 0;
             my $de = undef;
-            if ($m->{"k"} eq "cast") { fail($p, "a method name made by a dereference is not supported"); }
+            my $mref = 0;
+            if ($m->{"k"} eq "cast") { if ($m->{"t"} ne "\$") { fail($p, "unexpected " . $m->{"t"} . " after ->"); } $m = take($p, 1); $ma = here($p) - 1; $mref = 1; }
             if (is_op($p, "(")) { $args = parse_call_args($p); $paren = 1; }
             my @kids = ($e);
             if ($args) { push(@kids, $args); }
             my $n = node($p, "meth", $a, \@kids);
             $n->{"inv"} = $e;
             $n->{"mtok"} = $ma;
+            $n->{"mref"} = $mref;
             $n->{"name"} = $m->{"k"} eq "w" ? $m->{"t"} : "";
             $n->{"args"} = $args;
             $n->{"paren"} = $paren;
@@ -1282,7 +1284,7 @@ func parse_word($p, $a, $t) {
     if ($w eq "eval") {
         take($p, 1);
         if (peek($p, 1)->{"t"} eq "{") { my $b = parse_block($p); my $n = node($p, "evalb", $a, [$b]); $n->{"body"} = $b; return $n; }
-        my $e = starts_term($p) ? parse_unary($p) : undef;
+        my $e = starts_term($p) ? parse_expr($p, 16) : undef;
         my $n = node($p, "evals", $a, $e ? [$e] : []);
         $n->{"e"} = $e;
         return $n;
@@ -1333,12 +1335,17 @@ func parse_user_call($p, $a, $w) {
         return call_node($p, $a, $w, $e, 1);
     }
     if (($p->{"protos"}->{$w} // "") eq "0") { return call_node($p, $a, $w, undef, 0); }
+    if (($p->{"protos"}->{$w} // "") eq "\$" && !is_op($p, "(")) {
+        # a function of one argument binds like a named operator
+        if (!starts_term($p)) { return call_node($p, $a, $w, undef, 0); }
+        return call_node($p, $a, $w, parse_expr($p, 16), 0);
+    }
     if (($p->{"protos"}->{$w} // "") eq "&" && peek($p, 1)->{"t"} eq "{") {
         # name { block } LIST
         my $b = parse_block($p);
         my $e = undef;
-        if (is_op($p, ",")) { take($p, 0); }
-        if (starts_term($p)) { $e = parse_expr($p, 6); }
+        # (a comma after the block belongs to the list the call is in)
+        if (!is_op($p, ",") && starts_term($p)) { $e = parse_expr($p, 6); }
         my $n = node($p, "call", $a, $e ? [$b, $e] : [$b]);
         $n->{"name"} = $w;
         $n->{"args"} = $e;
@@ -1374,6 +1381,8 @@ func parse_user_call($p, $a, $w) {
         my $e = parse_expr($p, 6);
         return call_node($p, $a, $w, $e, 0);
     }
+    # ::ok !COND, TEXT
+    if ($y->{"k"} eq "o" && $y->{"t"} eq "!" && $w =~ /^(?:::)?[a-z]/) { return call_node($p, $a, $w, parse_expr($p, 6), 0); }
     return bare($p, $a, $w);
 }
 

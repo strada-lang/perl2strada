@@ -31,6 +31,8 @@ func close_at($s, $i) {
     while ($i < $n) {
         my $x = ch($s, $i);
         if ($x eq "\\") { $i += 2; next; }
+        # {'}'} and {"{"}
+        if ($d == 1 && ch($s, $i - 1) eq $o && ($x eq "'" || $x eq "\"") && substr($s, $i) =~ /^((["'])(?:[^"'\\]|\\.){0,40}\2)\s*[}\]]/) { $i += length($1); next; }
         if ($x eq $o) { $d++; }
         elsif ($x eq $c) { $d--; if ($d == 0) { return $i + 1; } }
         $i++;
@@ -110,7 +112,7 @@ func expr_end($s, $i, $mode) {
         if (($d eq "[" || $d eq "{") && subscript_ok($s, $j, $mode)) { $j = close_at($s, $j); next; }
         if ($d eq "-" && ch($s, $j + 1) eq ">") {
             my $x = ch($s, $j + 2);
-            if (($x eq "[" || $x eq "{") && subscript_ok($s, $j + 2, $mode)) { $j = close_at($s, $j + 2); next; }
+            if (($x eq "[" || $x eq "{") && subscript_ok($s, $j + 2, "str")) { $j = close_at($s, $j + 2); next; }
             if (substr($s, $j + 2, 2) eq "@*") { return $j + 4; }
             if (substr($s, $j + 2, 3) eq "\$#*") { return $j + 5; }
         }

@@ -61,6 +61,27 @@ Those become calls into a small package, `P5`. A single program gets only the
 functions it uses, at the end of the file. With modules, all of `P5` is written
 to `lib/P5.strada`.
 
+## CPAN modules: cpan2strada
+
+    ./cpan2strada Text::Table::Tiny -d packages
+
+downloads the distribution, converts it and the CPAN modules it needs, and
+writes one [pacco](https://github.com/strada-lang/pacco-registry) package for
+each. A module that Strada has itself is not converted; the packages use
+Strada's. The original tests run in Perl and then converted, compiled and in
+the VM, and `CONVERSION.md` in each package tells which pass and what needs a
+look. Licence and author are kept.
+
+- **The tests are programs from CPAN and run on this computer.** Use
+  `--no-tests` for code you do not trust.
+- **Modules written in C (XS)** are not converted. Their pure Perl version is
+  taken when there is one (`Text::CSV_PP` for `Text::CSV_XS`); otherwise the
+  functions written in C are stubs that throw and name the function.
+- Expect work by hand. Modules that make functions while they run, evaluate
+  strings as code or test for Perl's warnings pass few of their tests.
+- `perl5-compat` in the output has the helper module `P5` that the converted
+  packages share.
+
 ## What a note means
 
 - **"... is not supported: this throws when it is reached"**: the place holds
@@ -73,7 +94,7 @@ Not supported:
 - symbol tables, most typeglob assignments (`*name = sub {...}` works), `tie`
   on file handles
 - `(?{ code })` in patterns, `` $` `` and `$'`, setting `$;`
-- `local` on a slice, `delete local`, `use integer`, `use bigint`, `threads`
+- `local` on a slice, `delete local`, `use bigint`, `threads`
 - XS modules, Moose and Moo
 - modules that neither Strada nor the program brings along: the `use` line
   stays, and compiling names the module

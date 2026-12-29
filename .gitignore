@@ -1,3 +1,4 @@
 /perl2strada
 *.o
 __pycache__/
+/cpan2strada
