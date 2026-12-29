@@ -311,6 +311,33 @@ our $LIST_SEP = " ";
 ## OFS
 our $OFS;
 
+## is_utf8
+# has characters beyond one byte each
+func is_utf8($s) { return defined($s) && ref($s) eq "" && core::byte_length("" . $s) != length($s) ? 1 : ""; }
+
+## utf8_decode
+# utf8::decode and the others change the variable they are given
+func utf8_decode($r) {
+    if (!defined($$r) || P5::is_utf8($$r)) { return ""; }
+    if ($$r !~ /[^\x00-\x7f]/) { return 1; }
+    my $t = core::pack("U0a*", $$r);
+    if (length($t) == length($$r)) { return ""; }
+    $$r = $t;
+    return 1;
+}
+
+## utf8_encode
+func utf8_encode($r) { if (defined($$r)) { $$r = utf8::encode($$r); } return undef; }
+
+## utf8_upgrade
+func utf8_upgrade($r) { return length($$r // ""); }
+
+## utf8_downgrade
+func utf8_downgrade($r, $ok = 0) {
+    if (defined($$r) && $$r =~ /[^\x{00}-\x{ff}]/) { if ($ok) { return ""; } die(P5::at_line("Wide character in subroutine entry", core::caller(0))); }
+    return 1;
+}
+
 ## Config
 our %Config = (intsize => 4, ivsize => 8, uvsize => 8, nvsize => 8, ptrsize => 8, longsize => 8, doublesize => 8, byteorder => "12345678", path_sep => ":",
     osname => "linux", archname => core::uname()->{"machine"} . "-linux", sh => "/bin/sh", d_fork => "define", useperlio => "define", ivtype => "long", version => "5.38.2",
@@ -922,6 +949,14 @@ func readonly($v) { return 0; }
 
 ## dualvar
 func dualvar($n, $s) { return $s; }
+
+## ref
+# a file handle is a GLOB
+func ref($x) { return typeof($x) eq "filehandle" ? "GLOB" : ref($x); }
+
+## ref_slot
+# ref \$x
+func ref_slot($x) { return typeof($x) eq "filehandle" ? "GLOB" : ref($x) ne "" ? "REF" : "SCALAR"; }
 
 ## openhandle
 func openhandle($h) { return defined($h) && core::fileno($h) >= 0 ? $h : undef; }

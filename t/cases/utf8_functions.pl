@@ -1,0 +1,14 @@
+use strict; use warnings;
+my $c = pack("C*", 0xe2, 0x98, 0xba, 0x41);
+print length($c), " ", (utf8::is_utf8($c) ? 1 : 0), " ", (utf8::decode($c) ? 1 : 0), " ", length($c), " ", (utf8::is_utf8($c) ? 1 : 0), "\n";
+my $bad = pack("C*", 0xe2, 0x41);
+print utf8::decode($bad) ? 1 : 0, " ", length($bad), "\n";
+my %h = (k => "\x{263a}x");
+utf8::encode($h{k});
+print length($h{k}), " ", ord($h{k}), "\n";
+my $w = "\x{263a}";
+print utf8::downgrade($w, 1) ? 1 : 0, " ", length($w), "\n";
+eval { utf8::downgrade($w); }; print $@ =~ /^Wide character/ ? "dies\n" : "no\n";
+my $p = "abc"; print utf8::downgrade($p) ? 1 : 0, (utf8::is_utf8($p) ? 1 : 0), "\n";
+utf8::upgrade($p); print "$p\n";
+utf8::encode(my $q = "\x{e9}\x{263a}"); print length($q), "\n";

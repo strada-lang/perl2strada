@@ -1557,7 +1557,14 @@ func gen_call($c, $n) {
             return "SUPER::" . sub_word($c, $c->{"insub"}->{"name"} // "") . "(" . gen($c, $n->{"args"}) . ")";
         }
         if ($f eq "bytes::length") { return "core::byte_length(" . gen($c, $n->{"args"}) . ")"; }
-        if ($f eq "Encode::_utf_on" || $f eq "Encode::_utf_off") { my $v = gen($c, $n->{"args"}); return "(" . $v . " = utf8::" . ($s eq "_utf_on" ? "decode" : "encode") . "(" . $v . "))"; }
+        if (($m eq "utf8" || $f eq "Encode::is_utf8" || $f eq "Encode::_utf8_on" || $f eq "Encode::_utf8_off") && $n->{"args"} && $s =~ /^(?:is_utf8|decode|encode|upgrade|downgrade|_utf8_on|_utf8_off)$/) {
+            # these change their argument
+            if ($s eq "is_utf8") { return p5($c, "is_utf8") . "(" . gen($c, $n->{"args"}) . ")"; }
+            my @ua = @{P2S::Analyze::args_of($n)};
+            my $u = "utf8_" . ($s eq "_utf8_on" ? "decode" : $s eq "_utf8_off" ? "encode" : $s);
+            my $ar = $ua[0]->{"k"} eq "asg" || $ua[0]->{"k"} eq "my" ? "\\(" . gen($c, $ua[0]) . ")" : "\\" . gen($c, $ua[0]);
+            return p5($c, $u) . "(" . $ar . (scalar(@ua) > 1 ? ", " . gen($c, $ua[1]) : "") . ")";
+        }
         if ($f eq "Symbol::gensym") { return "undef"; }
         if ($f eq "Clone::clone") { return "clone(" . gen($c, $n->{"args"}) . ")"; }
         if (!$c->{"subs"}->{$f} && ($f eq "Cwd::getdcwd" || $m =~ /^(?:Win32|VMS|MacPerl|Mac|OS2|B)(?:::|$)/ && $s ne "perlstring")) { return p5($c, "undefined") . "(\"" . $f . "\"" . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
@@ -1850,6 +1857,13 @@ func gen_builtin($c, $n, $f) {
     if (!$n->{"args"}) {
         if ($TOPIC{$f}) { return $f . "(\$_)"; }
         return $n->{"paren"} ? generic($c, $n) : $f . "()";
+    }
+    if ($f eq "ref" && $n->{"args"} && $c->{"p"}->{"src"} =~ /['"]GLOB['"]|\bGLOB\b.*\bref\b/) {
+        # a file handle is a GLOB
+        my $ga = $n->{"args"};
+        while ($ga->{"k"} eq "paren" && $ga->{"e"}) { $ga = $ga->{"e"}; }
+        if ($ga->{"k"} eq "un" && $ga->{"op"} eq "\\" && $ga->{"e"}->{"k"} eq "var" && $ga->{"e"}->{"sig"} eq "\$") { $ga = $ga->{"e"}; return p5($c, "ref_slot") . "(" . gen($c, $ga) . ")"; }
+        return p5($c, "ref") . "(" . gen($c, $n->{"args"}) . ")";
     }
     if ($n->{"paren"}) { return generic($c, $n); }
     if ($f eq "scalar" && $n->{"args"}->{"k"} eq "list") { return "scalar((" . gen($c, $n->{"args"}) . ")[-1])"; }
