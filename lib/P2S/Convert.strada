@@ -18,7 +18,7 @@ use P2S::Source;
 
 # modules Strada has under the same name
 my %HAVE = map { $_ => 1 } qw(Algorithm::Diff Archive::Tar Archive::Zip Benchmark Carp Config::Tiny Cwd Data::Dumper Date::Parse DateTime DBI
-    Digest::CRC Digest::HMAC Digest::HMAC_MD5 Digest::HMAC_SHA1 Digest::MD5 Digest::SHA Digest::SHA3 Encode Errno Fcntl
+    Digest Digest::CRC Digest::HMAC Digest::HMAC_MD5 Digest::HMAC_SHA1 Digest::MD5 Digest::SHA Digest::SHA3 Encode Errno Fcntl
     File::Basename File::Compare File::Copy File::Find File::Glob File::Path File::Slurper File::Spec File::Spec::Functions File::Temp File::stat
     Getopt::Long Hash::Util HTTP::CookieJar HTTP::Tiny IO::Select IO::Socket IO::Socket::INET IO::Socket::UNIX IO::Socket::IP IO::Socket::SSL
     IPC::Open2 IPC::Open3 List::MoreUtils Math::Complex Math::Trig Memoize MIME::Base64 MIME::Lite MIME::QuotedPrint
@@ -709,7 +709,7 @@ func convert($src, $file, $opt) {
     foreach my $t (@{P2S::Source::glob_tails($src)}) { $c->{"dyntails"}->{$t} = 1; }
     my $plain = P2S::Source::code_only($src);
     # handles that are read as UTF-8
-    if ($plain =~ /:utf8|\bencoding\(\s*utf-?8/i || ($plain =~ /^\s*use\s+utf8\b/m && $src =~ /\n__(?:DATA|END)__\n/)) { $c->{"u8"} = 1; }
+    if ($plain =~ /:utf8|\bget_layers\b|\bencoding\(\s*utf-?8/i || ($plain =~ /^\s*use\s+utf8\b/m && $src =~ /\n__(?:DATA|END)__\n/)) { $c->{"u8"} = 1; }
     if ($plain =~ /^\s*use\s+open\b[^;]*utf-?8/mi) { $c->{"u8all"} = 1; }
     if ($src =~ /\bselect\b/) { $c->{"selects"} = 1; }
     if ($src =~ /\$\?/) { $c->{"childvar"} = 1; }

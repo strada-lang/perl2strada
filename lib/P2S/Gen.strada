@@ -551,7 +551,7 @@ func gen_elem($c, $n) {
         }
         elsif ($x eq "+" || $x eq "-") { return unsupported($c, $n, "@" . $x . " (match offsets)"); }
     }
-    my $base = gen($c, $b);
+    my $base = !$n->{"arrow"} && $n->{"k"} ne "key" && $b->{"k"} eq "var" && $b->{"name"} eq "INC" ? "\$" . p5($c, "INC") : gen($c, $b);
     my $open = $n->{"k"} eq "key" ? "{" : "[";
     my $close = $n->{"k"} eq "key" ? "}" : "]";
     my $s = $n->{"sub"};
@@ -1569,6 +1569,7 @@ func gen_call($c, $n) {
             my $ar = $ua[0]->{"k"} eq "asg" || $ua[0]->{"k"} eq "my" ? "\\(" . gen($c, $ua[0]) . ")" : "\\" . gen($c, $ua[0]);
             return p5($c, $u) . "(" . $ar . (scalar(@ua) > 1 ? ", " . gen($c, $ua[1]) : "") . ")";
         }
+        if ($f eq "PerlIO::get_layers" && $n->{"args"}) { return p5($c, "layers") . "(" . gen($c, @{P2S::Analyze::args_of($n)}[0]) . ")"; }
         if ($f eq "Symbol::gensym") { return "undef"; }
         if ($f eq "Clone::clone") { return "clone(" . gen($c, $n->{"args"}) . ")"; }
         if (!$c->{"subs"}->{$f} && ($f eq "Cwd::getdcwd" || $m =~ /^(?:Win32|VMS|MacPerl|Mac|OS2|B)(?:::|$)/ && $s ne "perlstring")) { return p5($c, "undefined") . "(\"" . $f . "\"" . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
@@ -2273,7 +2274,7 @@ func gen_expr_stmt($c, $n) {
     my $m = $n->{"mod"};
     my $k = $e->{"k"};
     if ($k eq "call" && $e->{"name"} eq "skip" && ($c->{"imp"}->{"skip"} // "") eq "Test::More") { return gen_skip($c, $n); }
-    if (!$m && ($n->{"want"} eq "v" || $n->{"ret"}) && ($k eq "num" || ($k eq "call" && ($e->{"name"} eq "binmode" || $e->{"name"} eq "study")) || ($k eq "call" && $e->{"name"} eq "require" && $e->{"module"} && !P2S::Convert::unknown_module($c, $e->{"module"})))) { if ($k eq "call") { gen($c, $e); } if ($n->{"ret"}) { return "return " . gen($c, $e) . ";"; } return ""; }
+    if (!$m && ($n->{"want"} eq "v" || $n->{"ret"}) && ($k eq "num" || ($k eq "call" && (($e->{"name"} eq "binmode" && !$c->{"u8"}) || $e->{"name"} eq "study")) || ($k eq "call" && $e->{"name"} eq "require" && $e->{"module"} && !P2S::Convert::unknown_module($c, $e->{"module"})))) { if ($k eq "call") { gen($c, $e); } if ($n->{"ret"}) { return "return " . gen($c, $e) . ";"; } return ""; }
     # my $x; that moved to file level
     if (($k eq "my") && !$m) {
         my $ds = $e->{"ds"} // [];

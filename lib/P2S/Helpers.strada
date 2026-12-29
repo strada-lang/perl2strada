@@ -421,10 +421,25 @@ END { foreach my $f (@P5::end_code) { $f->(); } }
 ## u8mark
 # handles that are read as UTF-8: open(..., "<:encoding(UTF-8)"), binmode
 our %u8fh;
+our %layer_count;
 func u8mark($fh, $on) {
-    if (ref($on) eq "" && $on !~ /^[01]?$/) { $on = $on =~ /utf-?8/i ? 1 : 0; }
+    if (ref($on) eq "" && $on !~ /^[01]?$/) {
+        # layers: 1 without any, 2 ("perlio") and up
+        my $k = "" . (0 + $fh);
+        if ($on eq ":pop") { my $n = scalar(@{[P5::layers($fh)]}); $P5::layer_count{$k} = $n > 1 ? $n - 1 : 1; $on = 0; }
+        else { delete $P5::layer_count{$k}; }
+        $on = $on =~ /utf-?8/i ? 1 : 0;
+    }
     $P5::u8fh{"" . (0 + $fh)} = $on;
     return 1;
+}
+
+## layers
+# PerlIO::get_layers
+func layers($fh) {
+    my $n = $P5::layer_count{"" . (0 + $fh)};
+    if (defined($n)) { return $n > 1 ? ("unix", "perlio") : ("unix"); }
+    return $P5::u8fh{"" . (0 + $fh)} ? ("unix", "perlio", "encoding(utf-8-strict)", "utf8") : ("unix", "perlio");
 }
 
 ## u8text
