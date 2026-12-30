@@ -398,8 +398,14 @@ func gen_subst($c, $n) {
     if ($n->{"code"}) {
         my @l = @{$n->{"code"}->{"kids"}};
         $r = "";
+        my $spos = $c->{"spos"};
+        $c->{"spos"} = $n->{"poskey"};
+        $c->{"sposused"} = 0;
         foreach my $st (@l) { $r .= ws_text(toks($c)->[$st->{"a"}]) . gen_stmt($c, $st); }
         $r = trim(keep_lines($r));
+        $c->{"spos"} = $spos;
+        # the last group is what follows the match, which gives pos()
+        if ($c->{"sposused"}) { $b = "(?:" . $b . ($fl =~ /x/ && index($b, "#") >= 0 ? "\n" : "") . ")(?=((?s:.*)))"; $c->{"sposused"} = 0; }
         if ($r =~ /;$/ && scalar(@l) == 1) { $r =~ s/;$//; }
         if (scalar(@l) > 1) { $r = "do { " . $r . " }"; }
         if ($o ne "{" && (index($r, $o) >= 0 || $o eq "'" )) { $o = "{"; $cl = "}"; $o2 = "{"; $cl2 = "}"; if (index($b, "{") >= 0 && $b !~ /^[^{}]*(?:\{[^{}]*\}[^{}]*)*$/) { warn_at($c, $n, "check the braces in this substitution"); } }
@@ -487,7 +493,7 @@ func gen0($c, $n) {
         });
     }
     if ($k eq "match" || $k eq "qr") { return with_pre($c, func () { return gen_match($c, $n); }); }
-    if ($k eq "subst") { return with_pre($c, func () { return match_text($c, "\$_", " =~ ", $n); }); }
+    if ($k eq "subst") { $n->{"poskey"} = "v:_"; return with_pre($c, func () { return match_text($c, "\$_", " =~ ", $n); }); }
     if ($k eq "tr") { return gen_tr($c, $n); }
     if ($k eq "qx") {
         my $q = quote_dq($c, $n);
@@ -780,6 +786,8 @@ func gen_bw($c, $n) {
     if ($w =~ /^POSIX::(\w+)$/) { my $pn = imported_name($c, "POSIX", $1); return $pn =~ /^-?\d+$/ ? $pn : $pn . "()"; }
     if ($w =~ /::[a-z_]\w*$/) { return $w . "()"; }
     if ($w eq "_") { return unsupported($c, $n, "the file handle _"); }
+    # NAME in one place and NAME() in another: a function made at run time
+    if ($c->{"callform"}->{$w} && !P2S::Convert::have_module($c, $w)) { return p5($c, "undefined") . "(\"" . ($c->{"pkg"} // "main") . "::" . $w . "\")"; }
     return "\"" . $w . "\"";
 }
 
@@ -1034,6 +1042,7 @@ func gen_bin($c, $n) {
     if ($o eq "=~" || $o eq "!~") {
         $r->{"bound"} = 1;
         if ($r->{"k"} eq "match" || $r->{"k"} eq "subst") {
+            if ($r->{"k"} eq "subst") { $r->{"poskey"} = pos_key($l); }
             return with_pre($c, func () {
                 $r->{"want2"} = $n->{"want"};
                 my $pm = pos_match($c, $r, $l);
@@ -1960,6 +1969,12 @@ func gen_builtin($c, $n, $f) {
     }
     if ($f eq "local") { return generic($c, $n); }
     if ($f eq "write") { return unsupported($c, $n, "write (a format)"); }
+    if ($f eq "pos" && ($c->{"spos"} // "") ne "" && $c->{"spos"} eq pos_key($x)) {
+        # in the code of s/.../.../e on the same variable: where the match starts
+        $c->{"sposused"} = 1;
+        my $v = $x ? gen($c, $x) : "\$_";
+        return "(length(" . $v . ") - length(captures()[-1]) - length(\$&))";
+    }
     if ($f eq "pos") { return p5($c, "pos") . "(\\" . ($x ? gen($c, $x) : "\$_") . ")"; }
     if ($f eq "readline") { $c->{"rs"} = 1; return p5($c, $n->{"want"} eq "l" ? "lines" : "line") . "(" . fh_arg($c, $x) . ")"; }
     if ($f eq "sysopen" || $f eq "opendir") {

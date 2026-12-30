@@ -193,7 +193,8 @@ func on_use($c, $p, $n) {
         return;
     }
     if ($PRAGMA{$m}) { return; }
-    my $info = $HAVE{$m} || $MAPPED{$m} ? undef : module_info($c, $m);
+    # the distribution's own Text::CSV and not Strada's
+    my $info = $MAPPED{$m} || ($HAVE{$m} && !$c->{"loose"} && !$c->{"libs"}) ? undef : module_info($c, $m);
     my $l = word_list($n->{"args"});
     my @names;
     if ($m eq "Scalar::Util" && $l) { foreach my $w (@{$l}) { if ($w =~ /^(?:blessed|reftype|refaddr|looks_like_number|weaken|readonly|isweak|openhandle)$/) { $p->{"protos"}->{$w} = "\$"; } } }
@@ -298,6 +299,23 @@ func set_const($c, $n, $pkg) {
     $c->{"pkg"} = $save;
 }
 
+func unary_handlers($c, $t) {
+    my $add = "";
+    foreach my $f (sort(keys(%{$c->{"unary"}}))) {
+        my $w = $f;
+        # only a sub that has its arguments in @_ and uses more than the first
+        if ($t =~ /\nfunc $f\(\@\w+\) \{/) { $w = $f . "_unary"; }
+        elsif ($t =~ /\nfunc $f \{(.*?)\}\n/s) {
+            my $b = $1;
+            if ($b =~ /(?<!\\)\@_|\$_\[/ && $b !~ /^\s*my \((?:\$\w+(?:, )?)+\) = \@_;[^@]*$/) { $w = $f . "_unary"; }
+        }
+        if ($w ne $f) { $add .= "func " . $w . "(\$o) { return " . $f . "(\$o, undef, \"\"); }\n"; }
+        $t =~ s/"$f\x06"/"$w"/g;
+    }
+    if ($add ne "") { $t =~ s/(\nuse overload [^\n]*?(?:\n[^\n]+?)*?;\n)/$1$add/; }
+    return $t;
+}
+
 func gen_overload($c, $n) {
     my $e = $n->{"args"};
     if (!$e) { return ""; }
@@ -324,6 +342,10 @@ func gen_overload($c, $n) {
             $fns .= $t . "\n";
         }
         else { P2S::Analyze::warn_at($c, $n->{"line"}, "the handler of overloaded " . $op . " is not a sub"); next; }
+        # Perl calls the handler of an operator with one operand with three
+        # arguments (OBJECT, undef, ""); a sub that looks at all of them is
+        # called through one that passes them (see unary_handlers)
+        if (index(" neg ! ~ bool \"\" 0+ abs ", " " . $op . " ") >= 0 && $nm !~ /^overload_/) { $c->{"unary"}->{$nm} = 1; $nm .= "\x06"; }
         push(@o, ($op eq "\"\"" ? "'\"\"'" : "\"" . $op . "\"") . " => \"" . $nm . "\"");
     }
     return $fns . "use overload " . join(", ", @o) . ";";
@@ -741,6 +763,7 @@ func convert_once($src, $file, $opt) {
     # comments after the last statement
     my $tail = P2S::Gen::ws_text($p->{"toks"}->[$tree->{"b"}]);
     my $text = assemble($c, $o, $tail);
+    if ($c->{"unary"}) { $text = unary_handlers($c, $text); }
     my @ws = sort { $a->{"line"} <=> $b->{"line"} } @{$c->{"warnings"}};
     return { text => $text, posd => $c->{"posd"}, warnings => \@ws, modules => $c->{"mods"}, helpers => scalar(keys(%{$c->{"helpers"}})) > 0 ? 1 : 0 };
 }
