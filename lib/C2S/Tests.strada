@@ -105,7 +105,8 @@ func helper_modules($opt) {
         my $rel = $1;
         try {
             my $x = P2S::Convert::convert(core::slurp($d->{"dir"} . "/" . $f), $d->{"dir"} . "/" . $f, { dirs => $opt->{"srcdirs"}, module => 1, loose => 1, diesig => $d->{"diesig"}, symtab => $d->{"dynamic"} });
-            my $s = $opt->{"to"} . "/t/lib/" . $rel . ".strada";
+            # package t::Helper, used with "." in @INC
+            my $s = $opt->{"to"} . "/t/lib/" . ($x->{"text"} =~ /^package t::/m ? "t/" : "") . $rel . ".strada";
             C2S::Dist::make_dir(core::dirname($s));
             core::spew($s, $x->{"text"});
         } catch ($e) { }

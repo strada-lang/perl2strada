@@ -45,6 +45,7 @@ func make_dir($d) {
 }
 
 func main() int {
+    core::set_recursion_limit(6000);      # a program nests as deep as its longest expression
     my @files;
     my @dirs;
     my $out = "";

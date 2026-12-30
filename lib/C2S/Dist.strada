@@ -136,10 +136,16 @@ func info($dir) {
     foreach my $x (@f) {
         if ($haslib) {
             if ($x =~ /^lib\/(.+)\.pm$/) { my $n = $1; $n =~ s/\//::/g; push(@mods, { name => $n, path => $dir . "/" . $x }); }
-        } elsif ($x =~ /^([^\/]+)\.pm$/) {
+        }
+        if ($x =~ /^([^\/]+)\.pm$/) {
+            my $file = $1;
             # an old layout: Foo.pm at the top holds the package it names first
             my $t = core::slurp($dir . "/" . $x);
-            if ($t =~ /^\s*package\s+([\w:]+)/m) { push(@mods, { name => $1, path => $dir . "/" . $x }); }
+            # (beside a lib/ only a file with the name of its package)
+            my $pk = $t =~ /^\s*package\s+([\w:]+)/m ? $1 : "";
+            my $rel = $pk;
+            $rel =~ s/::/\//g;
+            if ($pk ne "" && (!$haslib || $pk =~ /::\Q$file\E$/ && !(-f $dir . "/lib/" . $rel . ".pm"))) { push(@mods, { name => $pk, path => $dir . "/" . $x }); }
         }
     }
     return { dir => $dir, name => $name, version => $ver, abstract => $m->{"abstract"} // "", authors => [grep { $_ ne "" } @au], license => join(" OR ", map { $LICENSE{$_} // $_; } grep { $_ ne "" && $_ ne "unknown" } @lic),

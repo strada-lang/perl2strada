@@ -83,11 +83,20 @@ func convert_module($m, $top) {
     foreach my $x (sort(keys(%{$d->{"runtime"}}))) {
         if (!$opt{"deps"}) { next; }
         my $r = convert_module($x, 0);
+        if ($r eq "" || $r =~ /^!use Strada/) { perl_needs($w, $x); }
         if ($r =~ /^!(.*)/) { $w->{"missing"}->{$x} = $1; }
         elsif ($r ne "" && $r ne $n) { $w->{"deps"}->{$r} = 1; }
     }
     build($w);
     return $n;
+}
+
+# Strada has something of its own for module $m, but Perl needs the original
+# to run the tests for comparison
+func perl_needs($w, $m) {
+    if (!$opt{"tests"} || !$w->{"top"} || $m !~ /^[A-Z][\w:]*$/ || core::system_argv($opt{"perl"}, [$opt{"perl"}, "-e", "exit(eval { require " . $m . "; 1 } ? 0 : 1)"]) == 0) { return; }
+    try { push(@{$w->{"perldirs"}}, lib_of(C2S::Dist::info(C2S::Dist::get($m)))); }
+    catch ($e) { my $t = "" . $e; chomp($t); say(STDERR, "cpan2strada: " . $m . " for Perl: " . $t); }
 }
 
 func all_deps($n, $seen) {
@@ -142,7 +151,7 @@ func build($w) {
     say("   modules: " . (scalar(@{$d->{"modules"}}) - $bad) . " of " . scalar(@{$d->{"modules"}}) . " compile");
     if ($opt{"tests"} && ($w->{"top"} || $opt{"deptests"})) {
         $w->{"tests"} = C2S::Tests::run_all({ dist => $d, to => $to, home => $home, perl => $opt{"perl"}, interp => $opt{"interp"}, strada => $opt{"vmonly"} ? "" : $opt{"strada"},
-            perldirs => \@src, srcdirs => [lib_of($d), $d->{"dir"} . "/t/lib", $d->{"dir"} . "/t", @src], libdirs => [@libs, $to . "/t/lib"], jobs => $opt{"jobs"} });
+            perldirs => [@src, @{$w->{"perldirs"} // []}], srcdirs => [lib_of($d), $d->{"dir"} . "/t/lib", $d->{"dir"} . "/t", $d->{"dir"}, @src], libdirs => [@libs, $to . "/t/lib"], jobs => $opt{"jobs"} });
         my $p = scalar(grep { $_->{"perl"} eq "PASS" } @{$w->{"tests"}});
         my $g = scalar(grep { good($_) } @{$w->{"tests"}});
         my $o = scalar(grep { !good($_) && only_warnings($_) } @{$w->{"tests"}});
@@ -198,6 +207,7 @@ func report($w) {
 }
 
 func main() int {
+    core::set_recursion_limit(6000);      # a program nests as deep as its longest expression
     %opt = (dir => "", deps => 1, tests => 1, vmonly => 0, force => 0, strada => "strada", interp => "strada-interp", perl => "perl", jobs => core::nproc(), deptests => 0);
     my @m;
     my @args = @ARGV;

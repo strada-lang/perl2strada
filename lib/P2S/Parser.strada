@@ -391,7 +391,7 @@ func lex_dollar($p, $i) {
         $p->{"pos"}++;
         return { k => "cast", t => "\$" };
     }
-    if ($c1 eq "\$" && (is_word1($c2) || $c2 eq "\$" || $c2 eq "{" || $c2 eq ":")) { $p->{"pos"}++; return { k => "cast", t => "\$" }; }
+    if ($c1 eq "\$" && (is_word1($c2) || $c2 eq "\$" || $c2 eq "{" || $c2 eq ":" || $c2 =~ /^[1-9]/)) { $p->{"pos"}++; return { k => "cast", t => "\$" }; }
     if ($c1 eq "^" && $c2 =~ /^[A-Z]/) { $p->{"pos"} += 3; return { k => "v", sig => "\$", name => "^" . $c2, t => "\$^" . $c2 }; }
     if ($c1 eq ":" && $c2 eq ":" && at($p, $i + 3) eq "{") { $p->{"pos"} += 3; return { k => "v", sig => "\$", name => "main::", t => "\$::" }; }
     if ($c1 =~ /^\s/ || $c1 eq "") {
@@ -510,7 +510,11 @@ func end_statement($p) {
 
 func next_char_after_word($p, $t) {
     my $i = $t->{"p0"} + ($t->{"full"} // length($t->{"t"}));
-    while (at($p, $i) =~ /^\s/) { $i++; }
+    while (at($p, $i) =~ /^\s/) {
+        $i++;
+        # a comment between the word and what belongs to it
+        if (at($p, $i) eq "#") { while (at($p, $i) =~ /^[^\n]/) { $i++; } }
+    }
     return at($p, $i) . at($p, $i + 1);
 }
 
@@ -1104,6 +1108,8 @@ func parse_postfix($p) {
             next;
         }
         my $kd = $e->{"k"};
+        # $h {key}, $a [1]
+        if (!$deref && $t->{"ws"} =~ /^[ \t]+$/ && $kd eq "var" && $e->{"sig"} eq "\$" && ($o eq "{" || $o eq "[")) { $t->{"ws"} = ""; }
         if ($t->{"ws"} eq "" || $deref) {
             my $can = $deref || (($kd eq "var" || $kd eq "cast") && $e->{"sig"} eq "\$");
             if ($can && $o eq "[") { take($p, 0); my $s = parse_expr($p, 0); expect($p, "]"); $e = sub_node($p, "idx", $a, $e, $s, 0); $deref = 1; next; }
@@ -1300,7 +1306,7 @@ func parse_word($p, $a, $t) {
     if ($w eq "return" || $w eq "last" || $w eq "next" || $w eq "redo" || $w eq "goto") {
         my $e = undef;
         if ($w eq "return") { if (starts_term($p)) { $e = parse_expr($p, 6); } }
-        elsif (peek($p, 1)->{"k"} eq "w" && !ends_term(peek($p, 1))) { $e = undef; my $la = here($p); take($p, 1); my $n = node($p, "jump", $a, []); $n->{"word"} = $w; $n->{"label"} = $p->{"toks"}->[$la]->{"t"}; return $n; }
+        elsif (peek($p, 1)->{"k"} eq "w" && !ends_term(peek($p, 1)) && !($w eq "goto" && peek($p, 1)->{"t"} =~ /^(?:shift|pop)$/)) { $e = undef; my $la = here($p); take($p, 1); my $n = node($p, "jump", $a, []); $n->{"word"} = $w; $n->{"label"} = $p->{"toks"}->[$la]->{"t"}; return $n; }
         elsif ($w eq "goto") { $e = parse_unary($p); }
         my $n = node($p, $w eq "return" ? "return" : "jump", $a, $e ? [$e] : []);
         $n->{"word"} = $w;
@@ -1346,8 +1352,8 @@ func parse_user_call($p, $a, $w) {
         if (!starts_term($p)) { return call_node($p, $a, $w, undef, 0); }
         return call_node($p, $a, $w, parse_expr($p, 16), 0);
     }
-    if (($p->{"protos"}->{$w} // "") eq "&" && peek($p, 1)->{"t"} eq "{") {
-        # name { block } LIST
+    if ((($p->{"protos"}->{$w} // "") eq "&" || $w =~ /\w::[a-z]\w*$/) && peek($p, 1)->{"t"} eq "{" && peek($p, 1)->{"k"} eq "o") {
+        # name { block } LIST, Some::Module::name { block } LIST
         my $b = parse_block($p);
         my $e = undef;
         # (a comma after the block belongs to the list the call is in)
@@ -1375,6 +1381,7 @@ func parse_user_call($p, $a, $w) {
         take($p, 1);
         my $args = undef;
         if (is_op($p, "(")) { $args = parse_call_args($p); }
+        elsif ($w eq "new" && starts_term($p)) { $args = parse_expr($p, 6); }
         my $n = node($p, "indirect", $a, $args ? [$args] : []);
         $n->{"name"} = $w;
         $n->{"class"} = $y->{"t"};

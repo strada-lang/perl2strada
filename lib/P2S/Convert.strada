@@ -28,7 +28,7 @@ my %HAVE = map { $_ => 1 } qw(Algorithm::Diff Archive::Tar Archive::Zip Benchmar
 my %MAPPED = map { $_ => 1 } qw(Test POSIX Scalar::Util List::Util Time::HiRes Test::More Test::Simple builtin JSON JSON::PP JSON::XS Cpanel::JSON::XS JSON::MaybeXS);
 my %PRAGMA = map { $_ => 1 } qw(strict warnings warnings::register utf8 feature vars bytes less sort locale diagnostics experimental subs mro open version lib parent base constant
     overload integer autodie bignum bigint bigrat re encoding filetest if threads threads::shared English FindBin Exporter Symbol SelectSaver IO::Handle IO::File
-    FileHandle Tie::RefHash attributes fields sigtrap vmsish blib charnames UNIVERSAL Config XSLoader DynaLoader B AutoLoader SelfLoader Try::Tiny Carp::Heavy Clone);
+    FileHandle Tie::RefHash attributes fields sigtrap vmsish blib charnames UNIVERSAL Config XSLoader DynaLoader B AutoLoader SelfLoader Try::Tiny Carp::Heavy Carp::Clan Clone);
 # what a plain "use Module;" imports
 my %DEFAULT = (
     "Data::Dumper" => "Dumper", "Carp" => "carp croak confess", "Cwd" => "cwd getcwd", "File::Basename" => "basename dirname fileparse fileparse_set_fstype",
@@ -71,7 +71,7 @@ func unknown_module($c, $m) {
 func made_later($c, $m, $f) {
     if ($MAPPED{$m} || $PRAGMA{$m} || $c->{"pkgs"}->{$m}) { return 0; }
     my $i = module_info($c, $m);
-    return $i && $i->{"dyn"} && !$i->{"subs"}->{$f} && !$i->{"subs"}->{"AUTOLOAD"} ? 1 : 0;
+    return $i && $i->{"dyn"} && !$i->{"subs"}->{$f} && !$i->{"from"}->{$f} && !$i->{"subs"}->{"AUTOLOAD"} ? 1 : 0;
 }
 
 func need_module($c, $m) {
@@ -129,6 +129,23 @@ func listed_names($s, $sig, $v, $seen) {
     return \@o;
 }
 
+# the package whose function M::F is: M may only hand on another's
+func home_of($c, $m, $f) {
+    if ($HAVE{$m} && !$c->{"own"} || $MAPPED{$m} || $PRAGMA{$m} || $c->{"subs"}->{$m . "::" . $f}) { return $m; }
+    my $i = module_info($c, $m);
+    my $h = $i ? $i->{"from"}->{$f} : undef;
+    if (!defined($h)) { return $m; }
+    need_module($c, $h);
+    return $h;
+}
+
+# the modules whose import a module calls for its own users
+func reexported($s) {
+    my @o;
+    while ($s =~ /^\s*([A-Z]\w*(?:::\w+)+)\s*->\s*import\s*\(\s*\@EXPORT/mg) { my $n = $1; if (!grep { $_ eq $n } @o) { push(@o, $n); } }
+    return \@o;
+}
+
 func module_info($c, $m) {
     if (exists($c->{"modinfo"}->{$m})) { return $c->{"modinfo"}->{$m}; }
     my $rel = $m;
@@ -152,6 +169,7 @@ func module_info($c, $m) {
             if ($s =~ /%EXPORT_TAGS\s*=\s*\((.*?)\)\s*;/s) { my $t = $1; while ($t =~ /\[\s*(?:qw\s*[\(\[\{\/<|])?([^\]\)\}\/>|]*)/g) { my $l = $1; $l =~ s/['",&]/ /g; push(@k, grep { /^\w+$/ } split(" ", $l)); } }
             push(@e, @{listed_names($s, "@", "EXPORT", {})});
             push(@k, @{listed_names($s, "@", "EXPORT_OK", {})}, @{listed_names($s, "%", "EXPORT_TAGS", {})});
+            while ($s =~ /\$EXPORT_TAGS\s*\{\s*['"]?\w+['"]?\s*\}\s*=\s*\[\s*qw\s*[\(\[\{\/<|]([^\)\]\}\/>|]*)/g) { push(@k, grep { /^\w+$/ } split(" ", $1)); }
             my %consts;
             while ($s =~ /use\s+constant\s+(\w+)/g) { $consts{$1} = 1; }
             if ($s =~ /use\s+constant\s*\{(.*?)\}/s) { my $t = $1; while ($t =~ /(\w+)\s*=>/g) { $consts{$1} = 1; } }
@@ -161,7 +179,19 @@ func module_info($c, $m) {
             my %subs = %consts;
             while ($s =~ /^\s*(?:sub\s+|\*)(\w+)\b/mg) { $subs{$1} = 1; }
             my $dyn = $s =~ /^\s*\*\{/m ? 1 : 0;      # makes functions while it runs
-            $r = { subs => \%subs, dyn => $dyn, path => $p, export => \@e, ok => \@k, consts => \%consts, proto => \%proto, import => $s =~ /\bsub\s+import\b/ ? 1 : 0 };
+            # Other::Module->import(@EXPORT): its functions are handed on
+            my %from;
+            $c->{"modinfo"}->{$m} = undef;      # modules that name each other
+            foreach my $o (@{reexported($s)}) {
+                my $oi = $o eq $m ? undef : module_info($c, $o);
+                if (!$oi) { next; }
+                push(@e, @{$oi->{"export"}});
+                push(@k, @{$oi->{"ok"}});
+                foreach my $f (@{$oi->{"export"}}, @{$oi->{"ok"}}) { if (!$subs{$f}) { $from{$f} = $oi->{"from"}->{$f} // $o; } }
+                foreach my $f (keys(%{$oi->{"proto"}})) { $proto{$f} //= $oi->{"proto"}->{$f}; }
+                foreach my $f (keys(%{$oi->{"consts"}})) { $consts{$f} //= 1; }
+            }
+            $r = { from => \%from, subs => \%subs, dyn => $dyn, path => $p, export => \@e, ok => \@k, consts => \%consts, proto => \%proto, import => $s =~ /\bsub\s+import\b/ ? 1 : 0 };
             last;
         }
     }
@@ -190,6 +220,13 @@ func on_use($c, $p, $n) {
     $c->{"used"}->{$m} = 1;
     if ($m eq "constant") { note_consts($c, $p, $n); return; }
     if ($m eq "Try::Tiny") { return; }
+    if ($m eq "Carp::Clan") {
+        # makes these four in the package that uses it; its arguments are
+        # patterns for the packages to skip
+        foreach my $w (qw(carp croak confess cluck)) { $c->{"imp"}->{$w} = "Carp"; $p->{"known"}->{$w} = 1; $p->{"over"}->{$w} = 1; }
+        need_module($c, "Carp");
+        return;
+    }
     if ($m eq "lib" && $n->{"args"}) {
         foreach my $d (@{word_list($n->{"args"})}) {
             $d =~ s/^\$FindBin::(?:Real)?Bin/$c->{"dir"}/;
@@ -220,7 +257,7 @@ func on_use($c, $p, $n) {
     }
     foreach my $w (@names) {
         if ($w =~ /^\d/) { next; }
-        $c->{"imp"}->{$w} = $m;
+        $c->{"imp"}->{$w} = $info ? $info->{"from"}->{$w} // $m : $m;
         $p->{"known"}->{$w} = 1;
         $p->{"over"}->{$w} = 1;
         if ($BLOCKFN{$w} && ($m eq "List::Util" || $m eq "List::MoreUtils")) { $p->{"protos"}->{$w} = "&"; }
@@ -859,10 +896,10 @@ func assemble($c, $o, $tail) {
     my $uses = "";
     my $body0 = join("\n", map { $_->{"text"} } @items);
     if ($c->{"plan"}) { $main = "\nTest::plan(" . $c->{"plan"} . ");" . $main; }
-    foreach my $m (sort(keys(%{$c->{"adduse"}}))) { if (!$c->{"useseen"}->{$m} && !$c->{"pkgs"}->{$m}) { $uses .= ($m eq "POSIX" ? "use POSIX;" : use_text($c, $m, 0)) . "\n"; } }
     my $anymods = $c->{"module"} || $c->{"libs"};    # cpan2strada: the module under test may be loaded by require
     foreach my $m (keys(%{$c->{"mods"}})) { if ($c->{"mods"}->{$m} ne "") { $anymods = 1; } }
     if ($anymods && !$c->{"module"}) { $uses .= "use lib \"lib\";\n"; }
+    foreach my $m (sort(keys(%{$c->{"adduse"}}))) { if (!$c->{"useseen"}->{$m} && !$c->{"pkgs"}->{$m}) { $uses .= ($m eq "POSIX" ? "use POSIX;" : use_text($c, $m, 0)) . "\n"; } }
     my $helpers = scalar(keys(%{$c->{"helpers"}})) > 0 ? 1 : 0;
     if ($c->{"symtab"}) {
         my %by;
