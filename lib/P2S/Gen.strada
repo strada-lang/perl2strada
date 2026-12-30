@@ -1206,7 +1206,8 @@ func gen_ft($c, $n) {
     }
     if ($o eq "t") { return "core::isatty(core::fileno(" . ($e ? gen($c, $e) : "STDIN") . "))"; }
     my $a = $e ? gen($c, $e) : "\$_";
-    if (index("edfrwxlsz", $o) >= 0) { return "-" . $o . " " . $a; }
+    # a test that fails is "" or undef in Perl, 0 here: seen only as a value
+    if (index("edfrwxlsz", $o) >= 0) { return $n->{"want"} eq "b" ? "-" . $o . " " . $a : p5($c, "ft") . "(\"" . $o . "\", " . $a . ")"; }
     if ($o eq "M" || $o eq "A" || $o eq "C") { return p5($c, "file_age") . "(\"" . $o . "\", " . $a . ")"; }
     return p5($c, "file_test") . "(\"" . $o . "\", " . $a . ")";
 }
@@ -1670,7 +1671,8 @@ func topic_call($c, $n, $name) {
 func one_value($c, $a) {
     if ($a->{"k"} ne "meth" && $a->{"k"} ne "indirect" && ($a->{"k"} ne "call" || P2S::Parser::is_builtin($a->{"name"}))) { return "scalar(" . gen($c, $a) . ")"; }
     $c->{"rxn"}++;
-    return "(my \$one" . $c->{"rxn"} . " = " . gen($c, $a) . ")";
+    my $num = int($c->{"rxn"});
+    return "(my \$one" . $num . " = " . gen($c, $a) . ")";
 }
 
 func scalar_arg($c, $a) {
