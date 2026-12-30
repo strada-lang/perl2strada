@@ -308,7 +308,20 @@ func unary_handlers($c, $t) {
             my $b = $1;
             if ($b =~ /(?<!\\)\@_|\$_\[/ && $b !~ /^\s*my \((?:\$\w+(?:, )?)+\) = \@_;[^@]*$/) { $w = $f . "_unary"; }
         }
-        if ($w ne $f) { $add .= "func " . $w . "(\$o) { return " . $f . "(\$o, undef, \"\"); }\n"; }
+        elsif ($c->{"imp"}->{$f} && $t !~ /\nfunc $f\b/) {
+            # a sub of another module of this distribution
+            my $mi = module_info($c, $c->{"imp"}->{$f});
+            if (defined($mi) && core::slurp($mi->{"path"}) =~ /\nsub\s+$f\s*\{(.*?)\n\}/s) {
+                my $b = $1;
+                if ($b =~ /(?<!\\)\@_|\$_\[/ && $b !~ /^\s*my \((?:\$\w+(?:, )?)+\) = \@_;[^@]*$/) { $w = $f . "_unary"; }
+            }
+            # (`use overload` finds its handlers among the methods of the class,
+            # where an imported sub is not)
+            my $wargs = $w ne $f ? "(\$o, undef, \"\")" : "(\$o)";
+            $w = $f . "_unary";
+            $add .= "func " . $w . "(\$o) { return " . $c->{"imp"}->{$f} . "::" . $f . $wargs . "; }\n";
+        }
+        if ($w ne $f && !$c->{"imp"}->{$f}) { $add .= "func " . $w . "(\$o) { return " . $f . "(\$o, undef, \"\"); }\n"; }
         $t =~ s/"$f\x06"/"$w"/g;
     }
     if ($add ne "") { $t =~ s/(\nuse overload [^\n]*?(?:\n[^\n]+?)*?;\n)/$1$add/; }
@@ -345,6 +358,12 @@ func gen_overload($c, $n) {
         # arguments (OBJECT, undef, ""); a sub that looks at all of them is
         # called through one that passes them (see unary_handlers)
         if (index(" neg ! ~ bool \"\" 0+ abs ", " " . $op . " ") >= 0 && $nm !~ /^overload_/) { $c->{"unary"}->{$nm} = 1; $nm .= "\x06"; }
+        elsif ($c->{"imp"}->{$nm} && $nm !~ /^overload_/) {
+            # an imported sub is not a method of the class (see unary_handlers)
+            $c->{"ovn"}++;
+            $fns .= "func overload_" . $c->{"ovn"} . " { return " . $c->{"imp"}->{$nm} . "::" . $nm . "(\@_); }\n";
+            $nm = "overload_" . $c->{"ovn"};
+        }
         push(@o, ($op eq "\"\"" ? "'\"\"'" : "\"" . $op . "\"") . " => \"" . $nm . "\"");
     }
     return $fns . "use overload " . join(", ", @o) . ";";

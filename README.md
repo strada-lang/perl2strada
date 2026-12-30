@@ -99,6 +99,8 @@ Not supported:
 ## Differences without a note
 
 - `@_` holds copies: `$_[0] = ...` does not change the caller's variable.
+- `&f;` passes a copy of `@_`: what `f` shifts off is still there afterwards
+  (there is a warning when `f` does that).
 - `rand` gives other numbers for the same `srand`, and hash order differs.
 - A comparison that is false is `0` when it is stored and printed later (Perl:
   the empty string).
