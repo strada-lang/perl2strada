@@ -899,6 +899,7 @@ func gen_asg($c, $n) {
     if ($l->{"k"} eq "local" && $n->{"op"} eq "=" && $l->{"e"}->{"k"} eq "var" && $l->{"e"}->{"sig"} eq "%" && $l->{"e"}->{"name"} eq "_" && topic_refs($c)) {
         return "local \$" . p5($c, "topic_h") . " = {" . ($r->{"k"} eq "paren" ? ($r->{"e"} ? gen($c, $r->{"e"}) : "") : gen($c, $r)) . "}";
     }
+    if ($l->{"k"} eq "local" && $l->{"e"}->{"k"} eq "paren" && $l->{"e"}->{"e"} && $l->{"e"}->{"e"}->{"k"} eq "var" && $l->{"e"}->{"e"}->{"name"} eq "^W" && $n->{"want"} eq "v" && pure($r)) { return ""; }
     if ($l->{"k"} eq "local" && $n->{"op"} eq "=" && $l->{"e"}->{"k"} eq "paren" && $l->{"e"}->{"e"} && $l->{"e"}->{"e"}->{"k"} eq "list") {
         # local (@a, $b) = LIST;
         my @lv = map { gen($c, $_) } @{$l->{"e"}->{"e"}->{"kids"}};

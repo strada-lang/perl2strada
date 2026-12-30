@@ -16,7 +16,7 @@ use P2S::Gen;
 use P2S::Source;
 
 # modules Strada has under the same name
-my %HAVE = map { $_ => 1 } qw(Algorithm::Diff Archive::Tar Archive::Zip Benchmark Carp Config::Tiny Cwd Data::Dumper Date::Parse DateTime DBI
+my %HAVE = map { $_ => 1 } qw(Algorithm::Diff Archive::Tar Archive::Zip Benchmark Carp Config::Tiny Cwd Data::Dumper Date::Parse DBI
     Digest Digest::CRC Digest::HMAC Digest::HMAC_MD5 Digest::HMAC_SHA1 Digest::MD5 Digest::SHA Digest::SHA3 Encode Errno Fcntl
     File::Basename File::Compare File::Copy File::Find File::Glob File::Path File::Slurper File::Spec File::Spec::Functions File::Temp File::stat
     Getopt::Long Hash::Util HTTP::CookieJar HTTP::Tiny IO::Select IO::Socket IO::Socket::INET IO::Socket::UNIX IO::Socket::IP IO::Socket::SSL
@@ -61,7 +61,7 @@ func have_module($c, $m) { return $HAVE{$m} || $MAPPED{$m} || $PRAGMA{$m} || mod
 
 # nothing here has the module: asking for it fails, as it does in Perl
 func unknown_module($c, $m) {
-    if (!$c->{"loose"}) { return 0; }
+    if (!$c->{"loose"} && !$c->{"own"}) { return 0; }
     if ($m =~ /^(?:CORE|SUPER|UNIVERSAL|utf8|Internals|main|P5|Exporter|B|Carp::Heavy)$/ || $m !~ /^[A-Z]/) { return 0; }
     if ($HAVE{$m} || $MAPPED{$m} || $PRAGMA{$m} || $c->{"pkgs"}->{$m} || $c->{"used"}->{$m} || $c->{"classmap"}->{$m}) { return 0; }
     return module_info($c, $m) ? 0 : 1;
@@ -117,6 +117,12 @@ func listed_names($s, $sig, $v, $seen) {
     foreach my $x (@in) {
         if ($seen->{$x} || $s !~ /\@$x\s*=\s*([^;]*);/) { next; }
         my $l = $1;
+        if ($l =~ /^\s*(?:map|grep|keys|values|sort)\b/) {
+            # map { @{ $EXPORT_TAGS{$_} } } keys %EXPORT_TAGS
+            if ($l !~ /%EXPORT_TAGS/ || $s !~ /%EXPORT_TAGS\s*=\s*\((.*?)\)\s*;/s) { next; }
+            $l = $1;
+            $l =~ s/[\w:]+\s*=>/ /g;
+        }
         $l =~ s/\bqw\b|['",()\[\]{}&]/ /g;
         push(@o, (grep { $_ =~ /^[A-Za-z_]\w*$/ } split(" ", $l)), @{listed_names($s, "@", $x, $seen)});
     }

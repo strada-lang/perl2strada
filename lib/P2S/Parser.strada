@@ -475,6 +475,7 @@ func parse_file($p) {
     while ($src =~ /(?:^|\n|[;{}])\s*sub\s+([\w:]+)\s*(\([\$\@%&*;\\\[\]+_ ]*\))?/g) {
         my $nm = $1;
         $p->{"known"}->{$nm} = 1;
+        $p->{"ahead"}->{$nm} = 1;
         if (defined($2) && $2 =~ /^\(\s*&/) { $p->{"protos"}->{$nm} = "&"; }
         if (defined($2) && $2 =~ /^\(\s*\)/) { $p->{"protos"}->{$nm} = "0"; }
     }
@@ -542,7 +543,11 @@ func parse_statement($p) {
                 $n2->{"body"} = $b2;
                 return $n2;
             }
-            if ($w eq "sub" && is_word1($nc) && $nc ne "=>") { return parse_sub($p, 1); }
+            if ($w eq "sub" && is_word1($nc) && $nc ne "=>") {
+                my $sn = parse_sub($p, 1);
+                if (defined($sn->{"name"})) { $p->{"ahead"}->{$sn->{"name"}} = 0; }
+                return $sn;
+            }
             if (($w eq "my" || $w eq "state" || $w eq "our") && substr($p->{"src"}, $t->{"p0"}, 200) =~ /^\w+\s+sub\s+(\w+)/) {
                 # a lexical sub: a variable that holds a function
                 my $nm = $1;
@@ -1289,7 +1294,8 @@ func parse_word($p, $a, $t) {
         $n->{"e"} = $e;
         return $n;
     }
-    if ($nc =~ /^->/ && !$UNARY{$w} && !$p->{"known"}->{$w} && $w ne "return") { take($p, 1); my $n = bare($p, $a, $w); $n->{"cls"} = 1; return $n; }
+    # (Name->m is the class Name also when a sub Name comes later, or is this one)
+    if ($nc =~ /^->/ && !$UNARY{$w} && (!$p->{"known"}->{$w} || $p->{"ahead"}->{$w}) && $w ne "return") { take($p, 1); my $n = bare($p, $a, $w); $n->{"cls"} = 1; return $n; }
     take($p, 1);
     if ($w eq "return" || $w eq "last" || $w eq "next" || $w eq "redo" || $w eq "goto") {
         my $e = undef;
