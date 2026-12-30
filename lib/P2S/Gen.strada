@@ -541,6 +541,7 @@ func gen0($c, $n) {
     if ($k eq "bkey") { return $n->{"name"}; }
     if ($k eq "meth") { return gen_meth($c, $n); }
     if ($k eq "call") { return gen_call($c, $n); }
+    if ($k eq "methx") { return p5($c, "meth") . "(" . gen($c, $n->{"name"}) . ", " . gen($c, $n->{"inv"}) . ($n->{"args"} ? ", " . inner_args($c, $n) : "") . ")"; }
     if ($k eq "asg") { return gen_asg($c, $n); }
     if ($k eq "bin") { return gen_bin($c, $n); }
     if ($k eq "un") { if ($n->{"op"} eq "!" && $n->{"e"}->{"k"} eq "match") { $n->{"e"}->{"negated"} = 1; } return gen_un($c, $n); }
@@ -596,6 +597,12 @@ func gen0($c, $n) {
     if ($k eq "dofile") { return unsupported($c, $n, "do FILE"); }
     if ($k eq "return") { return gen_return($c, $n); }
     if ($k eq "jump") { return gen_jump($c, $n); }
+    if ($k eq "tern" && (is_jump($n->{"x"}) || is_jump($n->{"y"}))) {
+        # COND ? VALUE : next, inside an expression
+        my $jx = is_jump($n->{"x"});
+        return gen($c, $n->{"kids"}->[0]) . " ? " . ($jx ? unsupported($c, $n, "leaving from inside an expression") : gen($c, $n->{"x"}))
+            . " : " . (is_jump($n->{"y"}) ? unsupported($c, $n, "leaving from inside an expression") : gen($c, $n->{"y"}));
+    }
     if ($k eq "cast") { return gen_cast($c, $n); }
     if ($k eq "pderef") { return gen_pderef($c, $n); }
     if ($k eq "pslice") { return ($n->{"sig"} eq "%" ? kv_slice($c, $n, "\@{" . gen($c, $n->{"base"}) . "}") : "@{" . gen($c, $n->{"base"}) . "}" . ($n->{"br"} eq "[" ? "[" : "{") . key_text($c, $n->{"sub"}) . ($n->{"br"} eq "[" ? "]" : "}")); }
@@ -692,8 +699,10 @@ func special_var($c, $n) {
         if ($x eq ";") { return "\"\\x1c\""; }
         if ($x eq "|") { return "1"; }
         if ($x eq "[") { return "0"; }
+        if ($x eq ":") { return "\$" . p5($c, "format_break"); }
         if ($x eq "^W") { return "0"; }
-        if ($x eq "^WARNING_BITS" || $x eq "^H") { return "undef"; }
+        if ($x eq "^WARNING_BITS" || $x eq "^H" || $x eq "^E") { return "undef"; }
+        if ($x eq "^GLOBAL_PHASE") { return "\"RUN\""; }
         if ($x eq "^O") { return p5($c, "osname") . "()"; }
         if ($x eq "^T") { return p5($c, "start_time") . "()"; }
         if ($x eq "^X") { return "\"perl\""; }
@@ -703,7 +712,7 @@ func special_var($c, $n) {
         if ($x eq ">") { return "core::geteuid()"; }
         if ($x eq "(") { return "core::getgid()"; }
         if ($x eq ")") { return "core::getegid()"; }
-        if ($x eq "`" || $x eq "'" || $x eq "+" || $x eq "^N" || $x eq "~" || $x eq "^" || $x eq "=" || $x eq "-" || $x eq "%" || $x eq ":" || $x =~ /^\^/) { return unsupported($c, $n, "the variable \$" . $x); }
+        if ($x eq "`" || $x eq "'" || $x eq "+" || $x eq "^N" || $x eq "~" || $x eq "^" || $x eq "=" || $x eq "-" || $x eq "%" || $x =~ /^\^/) { return unsupported($c, $n, "the variable \$" . $x); }
     }
     if ($x eq "ENV" && $s eq "%") { return "%{core::environ()}"; }
     if ($x eq "+" && $s eq "%") { return "%{named_captures()}"; }
@@ -727,6 +736,9 @@ func gen_var($c, $n) {
     if ($x !~ /^\w+$/ || $x eq "_" && $n->{"sig"} eq "%" && topic_refs($c) || $x eq "ENV" || $x eq "INC" || $x eq "SIG") {
         my $t = special_var($c, $n);
         if ($t ne "") { return $t; }
+    }
+    if ($n->{"sig"} =~ /^[\$\@%]$/ && defined($c->{"ourpk"}->{$n->{"sig"} . $x}) && $c->{"ourpk"}->{$n->{"sig"} . $x} ne $c->{"pkg"} && !$c->{"mynames"}->{$n->{"sig"} . $x} && !$c->{"ours"}->{$c->{"pkg"} . " " . $n->{"sig"} . $x} && $c->{"ourpk"}->{$n->{"sig"} . $x} ne "main") {
+        return $n->{"sig"} . $c->{"ourpk"}->{$n->{"sig"} . $x} . "::" . $x;
     }
     if ($x eq "_" && $n->{"sig"} eq "@" && !$c->{"insub"} && !$n->{"insub"}) { return "()"; }
     if ($x eq "ARGV" && $n->{"sig"} eq "\$" && !$n->{"vk"}) { return "\$" . p5($c, "argv_name"); }
@@ -966,6 +978,20 @@ func target_special($c, $l) {
 }
 
 func gen_asg($c, $n) {
+    # $x ||= return;
+    if ($n->{"r"} && is_jump($n->{"r"}) && $n->{"op"} =~ /^(?:\|\||\/\/|&&)=$/) {
+        my $jl = gen($c, $n->{"l"});
+        return ($n->{"op"} eq "//=" ? "defined(" . $jl . ")" : $jl) . ($n->{"op"} eq "&&=" ? " and " : " or ") . gen($c, $n->{"r"});
+    }
+    # f() = 1;
+    if ($n->{"l"}->{"k"} eq "call" && $c->{"subs"}->{$c->{"pkg"} . "::" . $n->{"l"}->{"name"}} || $n->{"l"}->{"k"} eq "amp") { return unsupported($c, $n, "assigning to the result of a sub"); }
+    # local *FH = $handle;   (FH is read from or written to by its name)
+    if ($n->{"op"} eq "=" && ($n->{"l"}->{"k"} eq "local" ? $n->{"l"}->{"e"} : $n->{"l"})->{"k"} eq "var") {
+        my $gl = $n->{"l"}->{"k"} eq "local" ? $n->{"l"}->{"e"} : $n->{"l"};
+        if ($gl->{"sig"} eq "*" && $c->{"fhs"}->{$gl->{"name"}} && !is_code($n->{"r"}) && $n->{"r"}->{"k"} ne "anons") {
+            return ($n->{"l"}->{"k"} eq "local" ? "local " : "") . "\$" . $gl->{"name"} . " = " . gen($c, $n->{"r"});
+        }
+    }
     my $l = $n->{"l"};
     my $r = $n->{"r"};
     if ($l->{"k"} eq "local" && $l->{"e"} && $l->{"e"}->{"k"} eq "paren" && $l->{"e"}->{"e"}) {
@@ -1117,6 +1143,8 @@ func glob_assign($c, $n, $l, $r, $loc) {
     return ($loc ? "local " : "") . "\$" . $any . "::glob_code{" . $key . "} = " . gen($c, $r);
 }
 
+func is_jump($n) { return $n && ($n->{"k"} eq "return" || $n->{"k"} eq "jump") ? 1 : 0; }
+
 func is_code($r) { return $r->{"k"} eq "anons" || ($r->{"k"} eq "un" && $r->{"op"} eq "\\" && $r->{"e"}->{"k"} eq "amp") ? 1 : 0; }
 
 func pure($n) {
@@ -1156,6 +1184,8 @@ func gen_local($c, $n) {
     if ($e->{"k"} eq "var" && $e->{"sig"} eq "%" && $e->{"name"} eq "_" && topic_refs($c)) { return "local \$" . p5($c, "topic_h") . " = {}"; }
     if ($e->{"k"} eq "var" && $e->{"sig"} eq "*") { return "local \$" . $e->{"name"}; }
     if ($e->{"k"} eq "cast" && gen($c, $e) =~ /^P5::unsupported\(/) { return gen($c, $e); }
+    # local (*STDIN)
+    if ($e->{"k"} eq "paren" && $e->{"e"} && $e->{"e"}->{"k"} eq "var" && $e->{"e"}->{"sig"} eq "*" && $e->{"e"}->{"name"} =~ /^STD/) { return unsupported($c, $n, "local *" . $e->{"e"}->{"name"}); }
     if ($e->{"k"} eq "paren" && $e->{"e"} && $e->{"e"}->{"k"} eq "list") {
         # local ($., $@, $!): what Strada has as a variable
         my @l = grep { $_ =~ /^[\$\@%]/ && $_ ne "\$!" && $_ !~ /P5::unsupported/ } map { gen($c, $_) } @{$e->{"e"}->{"kids"}};
@@ -1550,7 +1580,8 @@ func gen_sub($c, $n) {
     elsif ($plan) {
         $t .= param_text($c, $plan) . " ";
         foreach my $v (@{$plan->{"vars"}}) {
-            if ($v->{"op"}) { $head .= "\n    \$" . $v->{"name"} . " " . $v->{"op"} . "= " . gen($c, $v->{"def"}) . ";"; }
+            if ($v->{"op"} && is_jump($v->{"def"})) { $head .= "\n    " . ($v->{"op"} eq "//" ? "defined(\$" . $v->{"name"} . ")" : "\$" . $v->{"name"}) . " or " . gen($c, $v->{"def"}) . ";"; }
+            elsif ($v->{"op"}) { $head .= "\n    \$" . $v->{"name"} . " " . $v->{"op"} . "= " . gen($c, $v->{"def"}) . ";"; }
             if ($v->{"sdef"} && $v->{"sop"} ne "=") { $head .= "\n    \$" . $v->{"name"} . " " . $v->{"sop"} . " " . gen($c, $v->{"sdef"}) . ";"; }
         }
         if ($c->{"poskeys"}) { $head .= forget_pos($c, [map { $_->{"name"} } grep { $_->{"sig"} eq "\$" && defined($_->{"name"}) } @{$plan->{"vars"}}]); }
@@ -1661,6 +1692,13 @@ func gen_if($c, $n) {
 
 func gen_jump($c, $n) {
     if ($n->{"word"} eq "goto" && !$n->{"e"} && $c->{"armlabels"} && $c->{"armlabels"}->{$n->{"label"} // ""}) { return "do { \$goto_" . $n->{"label"} . " = 1; goto " . $n->{"label"} . "; }"; }
+    # last LABEL where the loop is in the sub that called this one
+    if ($n->{"label"} && $n->{"word"} ne "goto" && $c->{"insub"}) {
+        my $lb = $n->{"label"};
+        my $is = $c->{"insub"};
+        my $lt = join("", map { $_->{"ws"} . $_->{"t"} } @{toks($c)}[$is->{"a"} .. $is->{"b"}]);
+        if ($lt !~ /\b$lb\s*:(?!:)/) { return unsupported($c, $n, $n->{"word"} . " " . $lb . " out of a sub"); }
+    }
     if ($n->{"word"} eq "goto" && $n->{"e"}) {
         my $e = $n->{"e"};
         if ($e->{"k"} eq "amp" && $e->{"name"} =~ /^Exporter::(?:import|export_to_level)$/) { return "return"; }
@@ -1831,6 +1869,8 @@ func one_value($c, $a) {
 }
 
 func scalar_arg($c, $a) {
+    if (($a->{"k"} eq "bw" || $a->{"k"} eq "call") && $a->{"a"} == $a->{"b"} && $a->{"name"} =~ /^\w+$/ && toks($c)->[$a->{"b"} + 1] && toks($c)->[$a->{"b"} + 1]->{"t"} eq "=>") { return "\"" . $a->{"name"} . "\""; }
+    if ($a->{"k"} eq "bw" && $a->{"fat"}) { return "\"" . $a->{"name"} . "\""; }
     P2S::Analyze::ctx($c, $a, "s");
     my $x = P2S::Analyze::arg_count($a);
     if ($x != 1) { return one_value($c, $a); }
@@ -1857,6 +1897,12 @@ func proto_args($c, $n, $proto) {
     return join(", ", @o);
 }
 
+func inner_args($c, $n) {
+    my $a = $n->{"args"};
+    while ($a->{"k"} eq "paren" && $a->{"e"}) { $a = $a->{"e"}; }
+    return gen($c, $a);
+}
+
 func gen_call($c, $n) {
     my $f = $n->{"name"};
     # written by P2S::EvalText
@@ -1868,6 +1914,7 @@ func gen_call($c, $n) {
     my $user = $c->{"subs"}->{$c->{"pkg"} . "::" . $f};
     if (!$user && $f =~ /^(?:main)?::(\w+)$/) { $user = $c->{"subs"}->{"main::" . $1}; }
     if (!$user && $f =~ /::/) { $user = $c->{"subs"}->{$f}; }
+    if ($user && $f =~ /^(?:abs|hex|oct)$/) { return ($f eq "abs" ? "math::abs" : "core::" . $f) . "(" . ($n->{"args"} ? inner_args($c, $n) : "\$_") . ")"; }
     if ($user && !P2S::Parser::is_builtin($f)) { return gen_user($c, $n, $user, sub_name($c, $f)); }
     if ($f =~ /^Storable::lock_/) { $f =~ s/lock_//; }
     if ($f =~ /^CORE::(?:GLOBAL::)?(\w+)$/) { $f = $1; $n->{"name"} = $f; }
@@ -2112,6 +2159,7 @@ func gen_builtin($c, $n, $f) {
     if (($f eq "exists" || $f eq "delete") && $x) {
         if ($x->{"k"} eq "local") { return unsupported($c, $n, "delete local"); }
         if ($x->{"k"} eq "amp") { my $q = $x->{"name"} =~ /::/ ? $x->{"name"} : $c->{"pkg"} . "::" . $x->{"name"}; return $c->{"subs"}->{$q} ? "1" : "0"; }
+        if ($x->{"k"} eq "ampc" && $f eq "exists") { need_symtab($c); return p5($c, "has_code") . "(" . full_name($c, sym_expr($c, $x)) . ")"; }
         if ($x->{"k"} eq "key" && !$x->{"arrow"} && $x->{"base"}->{"k"} eq "var") {
             if ($x->{"base"}->{"name"} eq "ENV") { return $f eq "exists" ? "defined(core::getenv(" . key_value($c, $x->{"sub"}) . "))" : "core::unsetenv(" . key_value($c, $x->{"sub"}) . ")"; }
             if ($x->{"base"}->{"name"} eq "INC" && $f eq "exists") { return "defined(" . p5($c, "inc") . "(" . key_value($c, $x->{"sub"}) . "))"; }
@@ -2368,6 +2416,7 @@ func gen_meth($c, $n) {
     if ($inv->{"k"} eq "bw" && ($inv->{"name"} eq "version" || $inv->{"name"} eq "threads")) { return unsupported($c, $n, $inv->{"name"} . "->" . $m); }
     # Exporter's: what a module exports is settled where its user is converted
     if ($m eq "export_to_level") { return "1"; }
+    if ($m =~ /^SUPER::(?:un)?import$/ && !$c->{"parents"}->{$c->{"pkg"}}) { return "1"; }
     if ($m =~ /^SUPER::(\w+)$/) { my $s = $1; return "SUPER::" . sub_word($c, $s) . "(" . gen($c, $inv) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
     if ($m =~ /^(.*)::(\w+)$/) { return $m . "(" . gen($c, $inv) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
     if ($IOMETHOD{$m} && (!$c->{"methsubs"}->{$m} || $c->{"loose"} && !($inv->{"k"} eq "var" && $inv->{"name"} =~ /^(?:self|this|class|proto)$/))) {

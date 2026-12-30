@@ -138,7 +138,7 @@ func build($w) {
     foreach my $f (C2S::Dist::files($to . "/lib")) {
         if ($f !~ /\.strada$/) { next; }
         my $old = core::slurp($to . "/lib/" . $f);
-        my $new = C2S::Link::fix($link, $old, \@libs, \%gone);
+        $link->{"module"} = 1; my $new = C2S::Link::fix($link, $old, \@libs, \%gone); $link->{"module"} = 0;
         if ($new ne $old) { core::spew($to . "/lib/" . $f, $new); }
     }
     $w->{"gone"} = \%gone;

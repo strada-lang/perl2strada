@@ -121,7 +121,7 @@ func run_all($opt) {
     helper_modules($opt);
     my $tl = $opt->{"to"} . "/t/lib";
     C2S::Link::dirs($opt->{"link"}, [$tl]);
-    if (-d $tl) { foreach my $f (C2S::Dist::files($tl)) { if ($f =~ /\.strada$/) { core::spew($tl . "/" . $f, C2S::Link::fix($opt->{"link"}, core::slurp($tl . "/" . $f), $opt->{"libdirs"}, {})); } } }
+    if (-d $tl) { $opt->{"link"}->{"module"} = 1; foreach my $f (C2S::Dist::files($tl)) { if ($f =~ /\.strada$/) { core::spew($tl . "/" . $f, C2S::Link::fix($opt->{"link"}, core::slurp($tl . "/" . $f), $opt->{"libdirs"}, {})); } } } $opt->{"link"}->{"module"} = 0;
     my @jobs = map { { file => $_, opt => $opt } } @t;
     if (!scalar(@jobs)) { return []; }
     return [Parallel::Fork::map(func ($j) { return one($j); }, \@jobs, $opt->{"jobs"})];

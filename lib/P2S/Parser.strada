@@ -1136,6 +1136,19 @@ func parse_postfix($p) {
             my $paren = 0;
             my $de = undef;
             my $mref = 0;
+            if ($m->{"k"} eq "cast" && $m->{"t"} eq "\$" && is_op($p, "{")) {
+                # $o->${\ NAME}(ARGS)
+                my $mb = parse_block($p);
+                my $mx = scalar(@{$mb->{"kids"}}) == 1 && $mb->{"kids"}->[0]->{"k"} eq "expr" ? $mb->{"kids"}->[0]->{"e"} : undef;
+                if (!$mx || $mx->{"k"} ne "un" || $mx->{"op"} ne "\\") { fail($p, "unexpected block after ->"); }
+                if (is_op($p, "(")) { $args = parse_call_args($p); $paren = 1; }
+                my $xn = node($p, "methx", $a, $args ? [$e, $mb, $args] : [$e, $mb]);
+                $xn->{"inv"} = $e;
+                $xn->{"name"} = $mx->{"e"};
+                $xn->{"args"} = $args;
+                $e = $xn;
+                next;
+            }
             if ($m->{"k"} eq "cast") { if ($m->{"t"} ne "\$") { fail($p, "unexpected " . $m->{"t"} . " after ->"); } $m = take($p, 1); $ma = here($p) - 1; $mref = 1; }
             if (is_op($p, "(")) { $args = parse_call_args($p); $paren = 1; }
             my @kids = ($e);
@@ -1385,7 +1398,14 @@ func parse_word($p, $a, $t) {
     return parse_user_call($p, $a, $w);
 }
 
+# { name => ...: a hash, not a block
+func hash_ahead($p) {
+    my $y = peek($p, 1);
+    return $y->{"t"} eq "{" && substr($p->{"src"}, $y->{"p0"}, 200) =~ /^\{\s*(?:-?\w+|'[^']*'|"[^"]*")\s*=>/ ? 1 : 0;
+}
+
 func parse_user_call($p, $a, $w) {
+    if ($w =~ /\w::[a-z]\w*$/ && hash_ahead($p)) { return call_node($p, $a, $w, parse_expr($p, 6), 0); }
     my $x = peek($p, 0);
     if ($x->{"t"} eq "(" && $x->{"k"} eq "o") {
         if ($w eq "qw") { fail($p, "qw"); }
@@ -1398,7 +1418,7 @@ func parse_user_call($p, $a, $w) {
         if (!starts_term($p)) { return call_node($p, $a, $w, undef, 0); }
         return call_node($p, $a, $w, parse_expr($p, 16), 0);
     }
-    if ((($p->{"protos"}->{$w} // "") eq "&" || $w =~ /\w::[a-z]\w*$/) && peek($p, 1)->{"t"} eq "{" && peek($p, 1)->{"k"} eq "o") {
+    if ((($p->{"protos"}->{$w} // "") eq "&" || $w =~ /\w::[a-z]\w*$/ && !hash_ahead($p)) && peek($p, 1)->{"t"} eq "{" && peek($p, 1)->{"k"} eq "o") {
         # name { block } LIST, Some::Module::name { block } LIST
         my $b = parse_block($p);
         my $e = undef;
@@ -1440,6 +1460,8 @@ func parse_user_call($p, $a, $w) {
         my $e = parse_expr($p, 6);
         return call_node($p, $a, $w, $e, 0);
     }
+    # Some::Module::name @list
+    if ($w =~ /\w::[a-z]\w*$/ && $yk eq "v" && $y->{"sig"} eq "\@") { return call_node($p, $a, $w, parse_expr($p, 6), 0); }
     # ::ok !COND, TEXT
     if ($y->{"k"} eq "o" && $y->{"t"} eq "!" && $w =~ /^(?:::)?[a-z]/) { return call_node($p, $a, $w, parse_expr($p, 6), 0); }
     return bare($p, $a, $w);

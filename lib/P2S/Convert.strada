@@ -107,6 +107,14 @@ func maybe_modules($c) {
         if ($c->{"module"} && $m eq ($c->{"pkg"} // "")) { next; }
         need_module($c, $m);
     }
+    # Module::Implementation: implementations => [ 'XS', 'PP' ]
+    if ($s =~ /\bimplementations\s*=>\s*(?:qw\s*)?[\[(]([^\])]*)[\])]/) {
+        my $il = $1;
+        while ($il =~ /(\w+)/g) {
+            my $m = $c->{"pkg"} . "::" . $1;
+            if ($1 !~ /^(?:XS|qw)$/ && !$seen{$m}++ && module_info($c, $m)) { $c->{"lateuse"}->{$m} = 1; $c->{"mods"}->{$m} = module_info($c, $m)->{"path"}; }
+        }
+    }
     # "Regexp::Common::$_", __PACKAGE__ . "::$name": every module below it.
     # They are read after this file, whose variables they may need.
     my %pre;
@@ -426,7 +434,7 @@ func gen_overload($c, $n) {
     for (my $i = 0; $i + 1 < scalar(@k); $i += 2) {
         my $op = $k[$i]->{"name"} // $k[$i]->{"tok"}->{"body"};
         my $v = $k[$i + 1];
-        if ($op eq "fallback") { push(@o, "\"fallback\" => " . ($v->{"k"} eq "call" ? "1" : P2S::Gen::gen($c, $v))); next; }
+        if ($op eq "fallback") { my $fv = $v->{"k"} eq "call" ? "1" : P2S::Gen::gen($c, $v); push(@o, "\"fallback\" => " . ($fv =~ /^(?:""|'')$/ ? "0" : $fv)); next; }
         if (index(" + - * / % ** x . \"\" == != < > <= >= <=> eq ne cmp neg ! ~ bool 0+ abs lt gt le ge += -= *= /= %= **= x= .= = ", " " . $op . " ") < 0) {
             if ($op eq "<>" || $op =~ /^[&\@%\$]\{\}$/) {
                 # P5::line and overload::Method find these; @$obj is not turned into a call
@@ -488,6 +496,13 @@ func extend_text($c, $l) {
     my $u = "";
     foreach my $p (@p) { if (!$c->{"pkgs"}->{$p} && !$c->{"useseen"}->{$p}) { $c->{"useseen"}->{$p} = 1; $u .= use_text($c, $p, 0) . "\n"; } }
     return $u . "extends " . join(", ", @p) . ";";
+}
+
+# A module that the text only names: nothing is imported from it
+func named_only($c, $m) {
+    my $t = use_text($c, $m, 0);
+    if (!$HAVE{$m} && $t =~ /^use [\w:]+;$/) { $t = substr($t, 0, length($t) - 1) . " ();"; }
+    return $t;
 }
 
 func use_text($c, $m, $line) {
@@ -568,9 +583,11 @@ func isa_names($c, $st) {
     return undef;
 }
 
-func is_export($st) {
+func is_export($c, $st) {
     if ($st->{"k"} ne "expr") { return 0; }
     my $e = $st->{"e"};
+    # a module that exports by itself reads the list
+    if ($c->{"ownexport"}) { return 0; }
     if ($e->{"k"} eq "asg") { $e = $e->{"l"}; }
     if ($e->{"k"} eq "my") { $e = $e->{"e"}; }
     if ($e->{"k"} eq "paren" && $e->{"e"}) { $e = $e->{"e"}; if ($e->{"k"} eq "list") { $e = $e->{"kids"}->[0]; } }
@@ -688,7 +705,7 @@ func do_file($c, $o, $kids) {
         }
         my $isa = isa_names($c, $st);
         if ($isa) { my $t = extend_text($c, $isa); if ($t ne "") { push(@{$o->{"items"}}, { text => $w . $t }); } next; }
-        if (is_export($st) && $c->{"module"}) { my $t = P2S::Gen::drop_ws($w); if ($t ne "") { push(@{$o->{"items"}}, { text => $t }); } next; }
+        if (is_export($c, $st) && $c->{"module"}) { my $t = P2S::Gen::drop_ws($w); if ($t ne "") { push(@{$o->{"items"}}, { text => $t }); } next; }
         if (inplace($c, $st)) {
             my $e = $st->{"e"};
             my $d = $e->{"l"}->{"ds"}->[0];
@@ -704,7 +721,7 @@ func do_file($c, $o, $kids) {
         while ($i + 1 < $n) {
             my $x = $kids->[$i + 1]->{"k"};
             if ($x eq "package" || $x eq "use" || $x eq "sub" || $x eq "phase" || $x eq "fwd") { last; }
-            if (isa_names($c, $kids->[$i + 1]) || (is_export($kids->[$i + 1]) && $c->{"module"}) || inplace_peek($c, $kids->[$i + 1])) { last; }
+            if (isa_names($c, $kids->[$i + 1]) || (is_export($c, $kids->[$i + 1]) && $c->{"module"}) || inplace_peek($c, $kids->[$i + 1])) { last; }
             $i++;
             $kids->[$i]->{"attop"} = 1;
             push(@group, $kids->[$i]);
@@ -858,7 +875,7 @@ func convert_once($src, $file, $opt) {
     $p->{"bad"} = [];
     my $module = $opt->{"module"} // ($file =~ /\.pm$/ ? 1 : 0);
     my $c = {
-        p => $p, file => $file, dir => $dir, dirpfx => $dir eq "." ? "" : $dir . "/", module => $module, warnings => [], warned => {}, helpers => {}, fhs => {}, methods => {}, mcalls => {}, calls => {},
+        p => $p, file => $file, dir => $dir, dirpfx => $dir eq "." ? "" : $dir . "/", module => $module, warnings => [], warned => {}, helpers => {}, ownexport => $module && $src =~ /^\s*sub\s+import\b/m && $src =~ /[\@%\$]EXPORT/ && $src !~ /^[^#\n]*\bExporter\b/m ? 1 : 0, fhs => {}, methods => {}, mcalls => {}, calls => {},
         refd => {}, sortsubs => {}, subs => {}, implicit => {}, valused => {}, imp => {}, impvar => {}, consts => {}, classmap => {}, used => {}, useseen => {}, modinfo => {}, mods => {}, adduse => {},
         pkgs => {}, own => ($opt->{"loose"} || $opt->{"libs"} ? 1 : 0), globsubs => {}, dirs => [@{$opt->{"dirs"} // []}, $dir, $dir . "/lib", "lib", "."], pre => [], rxn => 0, filevars => {}, ours => {}, ourlist => {}, ourseen => {}, subsout => [], extra => [], vars => {}, callform => {}, methsubs => {}, alldecls => []
     };
@@ -981,7 +998,7 @@ func assemble($c, $o, $tail) {
     my $anymods = $c->{"module"} || $c->{"libs"};    # cpan2strada: the module under test may be loaded by require
     foreach my $m (keys(%{$c->{"mods"}})) { if ($c->{"mods"}->{$m} ne "") { $anymods = 1; } }
     if ($anymods && !$c->{"module"}) { $uses .= "use lib \"lib\";\n"; }
-    foreach my $m (sort(keys(%{$c->{"adduse"}}))) { if (!$c->{"useseen"}->{$m} && !$c->{"pkgs"}->{$m}) { $uses .= ($m eq "POSIX" ? "use POSIX;" : use_text($c, $m, 0)) . "\n"; } }
+    foreach my $m (sort(keys(%{$c->{"adduse"}}))) { if (!$c->{"useseen"}->{$m} && !$c->{"pkgs"}->{$m}) { $uses .= ($m eq "POSIX" ? "use POSIX;" : named_only($c, $m)) . "\n"; } }
     my $helpers = scalar(keys(%{$c->{"helpers"}})) > 0 ? 1 : 0;
     if ($c->{"symtab"}) {
         my %by;
@@ -1037,6 +1054,7 @@ func assemble($c, $o, $tail) {
     }
     foreach my $q (sort(keys(%decl))) { if (!$done->{$q}) { $body = ($q eq "main" ? "" : "package " . $q . ";\n") . join("\n", @{$decl{$q}}) . "\n" . ($q eq "main" ? "" : "package main;\n") . $body; } }
     if ($anymods && !$c->{"module"}) { $body =~ s/(^|\n)use lib "lib";(?=\n)/$1/; }
+    if ($c->{"p"}->{"src"} =~ /\bModule::Implementation\b/) { maybe_modules($c); }
     my $late = join("", map { "use " . $_ . " ();\n" } sort(keys(%{$c->{"lateuse"} // {}})));
     if ($late ne "") {
         $body = "BEGIN { P5::late(qw(" . join(" ", sort(keys(%{$c->{"lateuse"}}))) . ")); }\n\n" . $body;

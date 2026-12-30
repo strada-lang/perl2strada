@@ -64,6 +64,7 @@ func has_function($x, $here, $p, $n) {
         }
     }
     my $k = $x->{"pk"}->{$p};
+    if ($p eq "main" && $x->{"module"} && (!$k || !$k->{$n})) { return 0; }
     if (!$k) { return $p eq "main" ? 1 : 0; }
     return $k->{$n} || $k->{"*"} || $n eq "new" ? 1 : 0;
 }
@@ -111,6 +112,14 @@ func fix($x, $text, $libs, $gone) {
         my $ref = $before eq "&" && $b > 0 && $t[$b - 1]->[1] eq "\\" ? 1 : 0;
         if ($before eq "->" || $before =~ /^(?:func|fn|package|use|extends|with|import)$/ || !$call && !$ref) { next; }
         if (has_function($x, \%here, $p, $f)) { next; }
+        if ($p eq "main") {
+            # the program that uses the module may have it
+            for (my $j = $a; $j <= $i; $j++) { $t[$j]->[1] = ""; }
+            if ($ref) { $t[$b]->[1] = ""; $t[$b - 1]->[1] = ""; }
+            $t[$a]->[1] = "P5::code(\"" . $name . "\")" . ($ref ? "" : "->");
+            $n++;
+            next;
+        }
         $gone->{$name} = 1;
         $n++;
         if ($ref) {

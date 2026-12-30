@@ -96,6 +96,10 @@ func args_of($n) {
 
 func note_call($c, $n) {
     my $f = $n->{"name"};
+    if ($f =~ /^(?:read|sysread|syswrite|eof|seek|sysseek|tell|truncate|binmode|fileno|flock|readdir|closedir)$/) {
+        my $h = args_of($n)->[0];
+        if ($h && $h->{"k"} eq "bw" && $h->{"name"} =~ /^[A-Z]\w*$/ && $h->{"name"} !~ /^STD(?:IN|OUT|ERR)$/) { $c->{"fhs"}->{$h->{"name"}} = 1; }
+    }
     if ($f eq "open" || $f eq "opendir" || $f eq "sysopen" || $f eq "socket" || $f eq "pipe" || $f eq "close") {
         foreach my $a (@{args_of($n)}) {
             if ($a->{"k"} eq "bw" && $a->{"name"} !~ /^STD(?:IN|OUT|ERR)$/) { $c->{"fhs"}->{$a->{"name"}} = 1; }
@@ -118,6 +122,8 @@ func look($s, $key) {
 }
 
 func declare($c, $s, $sig, $name, $word, $line) {
+    if ($word eq "our") { if (!defined($c->{"ourpk"}->{$sig . $name})) { $c->{"ourpk"}->{$sig . $name} = $c->{"pkg"}; } }
+    else { $c->{"mynames"}->{$sig . $name} = 1; }
     my $d = { sig => $sig, name => $name, word => $word, owner => $c->{"owner"}, pkg => $c->{"pkg"}, line => $line, cross => 0, anon => $c->{"inanon"} };
     $s->{"vars"}->{$sig . $name} = $d;
     push(@{$c->{"alldecls"}}, $d);
