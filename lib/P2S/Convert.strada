@@ -151,6 +151,7 @@ func module_info($c, $m) {
             if ($s =~ /use\s+constant\s*\{(.*?)\}/s) { my $t = $1; while ($t =~ /(\w+)\s*=>/g) { $consts{$1} = 1; } }
             my %proto;
             while ($s =~ /sub\s+(\w+)\s*(\([\$\@%&*;\\\[\]]*\))/g) { $proto{$1} = $2; }
+            while ($s =~ /^\s*\*(\w+)\s*=\s*\\&(\w+)\s*;/mg) { my ($al, $of) = ($1, $2); if ($proto{$of}) { $proto{$al} = $proto{$of}; } }
             my %subs = %consts;
             while ($s =~ /^\s*(?:sub\s+|\*)(\w+)\b/mg) { $subs{$1} = 1; }
             my $dyn = $s =~ /^\s*\*\{/m ? 1 : 0;      # makes functions while it runs
