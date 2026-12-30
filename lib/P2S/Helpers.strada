@@ -35,6 +35,10 @@ func eval {
 ## call
 func call { my $f = shift; return $f->(@_); }
 
+## topic_h
+# %_, behind a reference: *_ = $hashref makes it another hash
+our $topic_h = {};
+
 ## on_warn
 our $on_warn;
 
@@ -51,7 +55,7 @@ func at_line($text, $c) {
 ## die
 func die {
     my $c = core::caller(0);
-    if (scalar(@_) == 1 && ref($_[0]) ne "") { die($_[0]); }
+    if (scalar(@_) == 1 && ref($_[0]) ne "") { if ($P5::on_die) { $P5::on_die->($_[0]); } die($_[0]); }
     my $t = P5::at_line(scalar(@_) && join("", @_) ne "" ? join("", @_) : "Died", $c);
     if ($P5::on_die) { $P5::on_die->($t); }
     die($t);
@@ -140,6 +144,10 @@ func pos($r) {
     my $e = $P5::pos_of{core::refaddr($r)};
     return $e && defined($$r) && $e->[1] eq $$r ? $e->[0] : undef;
 }
+
+## no_pos
+# variables that just got a new value have no position any more
+func no_pos { foreach my $r (@_) { delete($P5::pos_of{core::refaddr($r)}); } return 1; }
 
 ## set_pos
 func set_pos($r, $p) {
@@ -347,12 +355,13 @@ our %Config = (intsize => 4, ivsize => 8, uvsize => 8, nvsize => 8, ptrsize => 8
 # print with $, and $\
 func print {
     my $h = shift;
-    my $t = join($P5::OFS // "", @_) . ($P5::ORS // "");
+    my $t = join($P5::OFS // "", @_) . ($P5::ORS_loop ? "" : $P5::ORS // "");
     return print($h, $t) ? 1 : "";
 }
 
 ## ORS
 our $ORS;
+our $ORS_loop;
 
 ## line
 # one line with its line end, as Perl's <$fh>; undef at the end
@@ -851,8 +860,8 @@ func io {
     if ($m eq "say") { print($h, @_, "\n"); return 1; }
     if ($m eq "printf") { my $f = shift; print($h, sprintf($f, @_)); return 1; }
     if ($m eq "close") { return core::close($h) == 0 ? 1 : ""; }
-    if ($m eq "getline") { return P5::line($h); }
-    if ($m eq "getlines") { return P5::lines($h); }
+    if ($m eq "getline") { return P5::u8line($h); }
+    if ($m eq "getlines") { return P5::u8lines($h); }
     if ($m eq "autoflush") { core::autoflush($h, scalar(@_) ? $_[0] : 1); return 1; }
     if ($m eq "flush") { return core::flush($h); }
     if ($m eq "eof") { return core::eof($h); }

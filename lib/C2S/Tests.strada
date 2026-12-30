@@ -71,7 +71,7 @@ func one($job) {
     my $x;
     my $rel = $f;
     $rel =~ s/\.t$/.strada/;
-    try { $x = P2S::Convert::convert(core::slurp($d->{"dir"} . "/" . $f), $d->{"dir"} . "/" . $f, { dirs => $o->{"srcdirs"}, module => 0, datafh => scalar(grep { $_ =~ /^t\/.*\.pm$/ } @{$d->{"files"}}) ? 1 : 0, symtab => $d->{"dynamic"} }); }
+    try { $x = P2S::Convert::convert(core::slurp($d->{"dir"} . "/" . $f), $d->{"dir"} . "/" . $f, { dirs => $o->{"srcdirs"}, module => 0, libs => 1, diesig => $d->{"diesig"}, datafh => scalar(grep { $_ =~ /^t\/.*\.pm$/ } @{$d->{"files"}}) ? 1 : 0, symtab => $d->{"dynamic"} }); }
     catch ($e) { $r->{"vm"} = "PARSE"; $r->{"compiled"} = "PARSE"; $r->{"detail"} = "" . $e; chomp($r->{"detail"}); return $r; }
     my $s = $to . "/" . $rel;
     C2S::Dist::make_dir(core::dirname($s));
@@ -101,7 +101,7 @@ func helper_modules($opt) {
         if ($f !~ /^t\/(?:lib\/)?(.+)\.pm$/) { next; }
         my $rel = $1;
         try {
-            my $x = P2S::Convert::convert(core::slurp($d->{"dir"} . "/" . $f), $d->{"dir"} . "/" . $f, { dirs => $opt->{"srcdirs"}, module => 1, loose => 1, symtab => $d->{"dynamic"} });
+            my $x = P2S::Convert::convert(core::slurp($d->{"dir"} . "/" . $f), $d->{"dir"} . "/" . $f, { dirs => $opt->{"srcdirs"}, module => 1, loose => 1, diesig => $d->{"diesig"}, symtab => $d->{"dynamic"} });
             my $s = $opt->{"to"} . "/t/lib/" . $rel . ".strada";
             C2S::Dist::make_dir(core::dirname($s));
             core::spew($s, $x->{"text"});

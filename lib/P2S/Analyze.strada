@@ -229,7 +229,15 @@ func scope($c, $s, $n) {
     }
     if ($k eq "sub") { scope_sub($c, $s, $n, 1); return; }
     if ($k eq "anons") { scope_sub($c, $s, $n, 0); return; }
-    if ($k eq "block") { scope_list($c, new_scope($s), $n->{"kids"}); return; }
+    if ($k eq "block") { my $pk = $c->{"pkg"}; scope_list($c, new_scope($s), $n->{"kids"}); $c->{"pkg"} = $pk; return; }
+    if ($k eq "package") {
+        # inside a block: until the block ends
+        my $pk = $c->{"pkg"};
+        $c->{"pkg"} = $n->{"name"};
+        $c->{"pkgs"}->{$n->{"name"}} = 1;
+        if ($n->{"body"}) { scope($c, $s, $n->{"body"}); $c->{"pkg"} = $pk; }
+        return;
+    }
     if ($k eq "if" || $k eq "while" || $k eq "cfor") { scope_list($c, new_scope($s), $n->{"kids"}); return; }
     if ($k eq "foreach") {
         if ($n->{"list"}) { scope($c, $s, $n->{"list"}); }

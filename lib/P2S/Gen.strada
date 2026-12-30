@@ -184,6 +184,31 @@ func build($c, $l, $i, $inner, $repl) {
 
 func string_text($c, $parts, $repl) { my $r = build($c, pieces($parts), 0, 0, $repl); return $r->[0]; }
 
+# "\xfe\xff" is two bytes in Perl and two characters in Strada, which a file
+# holds as four bytes. A string with such codes is made of bytes, unless the
+# program writes or reads encoded text and the string has ordinary text too.
+func byte_codes($c, $s) {
+    if ($s !~ /\\x/ || $s =~ /[^\x00-\x7f]|\\x\{0*[1-9a-fA-F][0-9a-fA-F]{2,}\}/) { return $s; }
+    my $q = $s;
+    $q =~ s/\\\\/  /g;
+    if ($q !~ /\\x(?:[89a-fA-F][0-9a-fA-F]|\{0*[89a-fA-F][0-9a-fA-F]\})/) { return $s; }
+    if ($c->{"p"}->{"src"} =~ /:utf-?8|:encoding|\buse\s+(?:utf8|open|Encode)\b|\bdecode|\\x\{0*[1-9a-f][0-9a-f]{2,}\}|\bchr\b.*\b0x[0-9a-f]{3}/i && $q =~ /^(?:[^\\]|\\[^x]|\\x\{?[0-7])/) { return $s; }
+    my $out = "";
+    while ($s =~ /\G((?:[^\\]|\\(?!x\{?0*[89a-fA-F][0-9a-fA-F]).)*)((?:\\x(?:[89a-fA-F][0-9a-fA-F]|\{0*[89a-fA-F][0-9a-fA-F]\}))*)/gs) {
+        my $text = $1;
+        my $codes = $2;
+        if ($text eq "" && $codes eq "") { last; }
+        $out .= $text;
+        if ($codes ne "") {
+            $codes =~ s/\\x\{?0*([0-9a-fA-F]+)\}?/0x$1,/g;
+            $codes =~ s/,$//;
+            $codes =~ s/,/, /g;
+            $out .= "\${" . ($codes =~ /,/ ? "core::pack(\"C*\", " . $codes . ")" : "core::byte(" . $codes . ")") . "}";
+        }
+    }
+    return $out;
+}
+
 func gen_str($c, $n) {
     my $t = $n->{"tok"};
     if (!$t->{"interp"}) {
@@ -202,7 +227,9 @@ func gen_str($c, $n) {
         }
         return ($t->{"op"} eq "q" ? "q" : "") . $t->{"open"} . keep_lines($t->{"body"}) . $t->{"close"};
     }
-    return ($t->{"op"} eq "qq" ? "qq" : "") . $t->{"open"} . string_text($c, $n->{"parts"}, 0) . $t->{"close"};
+    my $st = byte_codes($c, string_text($c, $n->{"parts"}, 0));
+    if ($st =~ /^\$\{(core::(?:pack\("C\*", |byte\()[0-9a-fA-Fx, ]+\))\}$/) { return $1; }
+    return ($t->{"op"} eq "qq" ? "qq" : "") . $t->{"open"} . $st . $t->{"close"};
 }
 
 func gen_hd($c, $n) {
@@ -244,6 +271,34 @@ func flags_ok($c, $n, $f) {
     return $f;
 }
 
+# The helpers remember a position by the variable's address, and forget it
+# where the variable gets a new value (Perl does; without that, the next
+# variable at the address had it). The first pass over a file notes which
+# variables ("v:NAME") and hash keys ("k:NAME") have positions.
+func pos_key($l) {
+    if (!$l) { return "v:_"; }
+    if ($l->{"k"} eq "paren" && $l->{"e"}) { return pos_key($l->{"e"}); }
+    if ($l->{"k"} eq "my" || $l->{"k"} eq "local") { return $l->{"e"} && $l->{"e"}->{"k"} ne "paren" ? pos_key($l->{"e"}) : ""; }
+    if ($l->{"k"} eq "var" && $l->{"sig"} eq "\$") { return "v:" . $l->{"name"}; }
+    if ($l->{"k"} eq "key" && $l->{"sub"} && $l->{"sub"}->{"k"} eq "bkey") { return "k:" . $l->{"sub"}->{"name"}; }
+    return "";
+}
+func note_pos($c, $l) { my $k = pos_key($l); if ($k ne "") { $c->{"posd"}->{$k} = 1; } }
+func has_pos($c, $k) { return $k ne "" && $c->{"poskeys"} && $c->{"poskeys"}->{$k} ? 1 : 0; }
+func forget_pos($c, $names) {
+    my @l = grep { has_pos($c, "v:" . $_) } @{$names};
+    return scalar(@l) ? " " . p5($c, "no_pos") . "(" . join(", ", map { "\\\$" . $_ } @l) . ");" : "";
+}
+# the variables of "my ($a, $b) = ..." and "($a, $b) = ..."
+func list_names($st) {
+    if ($st->{"k"} ne "expr" || $st->{"mod"} || $st->{"e"}->{"k"} ne "asg" || $st->{"e"}->{"op"} ne "=") { return []; }
+    my $l = $st->{"e"}->{"l"};
+    if ($l->{"k"} eq "my") { $l = $l->{"e"}; }
+    if (!$l || $l->{"k"} ne "paren" || !$l->{"e"}) { return []; }
+    my @v = $l->{"e"}->{"k"} eq "list" ? @{$l->{"e"}->{"kids"}} : ($l->{"e"});
+    return [map { $_->{"name"} } grep { $_->{"k"} eq "var" && $_->{"sig"} eq "\$" } @v];
+}
+
 # In a program that asks for pos() or uses \G, a //g match that is a condition
 # goes through a helper, which keeps the position for each variable.
 func pos_match($c, $m, $l) {
@@ -260,6 +315,7 @@ func pos_match($c, $m, $l) {
     my $cl = "}";
     if ($b !~ /^[^{}]*(?:\{[^{}]*\}[^{}]*)*$/) { foreach my $d ("!", "|", "#", "~", "^", "/") { if (index($b, $d) < 0) { $o = $d; $cl = $d; last; } } }
     my $loose = !$at && $b =~ /\^|\\[bBA]|\(\?<[=!]/ ? 1 : 0;      # looks at what is in front
+    note_pos($c, $l);
     return p5($c, "match_g") . "(\\" . ($l ? gen($c, $l) : "\$_") . ", qr" . $o . $b . $cl . $f . ", " . $at . ", " . $keep . ", " . $loose . ")";
 }
 
@@ -518,7 +574,7 @@ func plain_name($c, $n) {
     if (!$d && $n->{"key"} && $c->{"impvar"}->{$n->{"key"}}) { return $c->{"impvar"}->{$n->{"key"}} . "::" . $name; }
     if ($d) {
         if ($d->{"new"}) { return $d->{"new"}; }
-        if ($d->{"word"} eq "our" && $d->{"pkg"} ne ($n->{"inpkg"} // $d->{"pkg"})) { return $d->{"pkg"} . "::" . $name; }
+        if ($d->{"word"} eq "our" && ($d->{"pkg"} ne ($n->{"inpkg"} // $d->{"pkg"}) || $c->{"blkpkg"})) { return $d->{"pkg"} . "::" . $name; }
         return $name;
     }
     if ($name =~ /^::(.*)/) { return "main::" . $1; }
@@ -556,6 +612,7 @@ func special_var($c, $n) {
     if ($x eq "ENV" && $s eq "%") { return "%{core::environ()}"; }
     if ($x eq "+" && $s eq "%") { return "%{named_captures()}"; }
     if (($x eq "+" || $x eq "-") && $s eq "@") { return unsupported($c, $n, "@" . $x); }
+    if ($x eq "_" && $s eq "%") { return "%{\$" . p5($c, "topic_h") . "}"; }
     if ($x eq "INC" && $s eq "@") { warn_at($c, $n, "\@INC is empty: modules are found when the program is built"); return "\@" . p5($c, "INC"); }
     if ($x eq "INC" || $x eq "SIG") { return unsupported($c, $n, $s . $x); }
     return "";
@@ -571,7 +628,7 @@ func gen_var($c, $n) {
         if ($x eq "DATA") { $c->{"fhs"}->{"DATA"} = 1; return "\$DATA"; }
         return unsupported($c, $n, "the glob *" . $x);
     }
-    if ($x !~ /^\w+$/ || $x eq "ENV" || $x eq "INC" || $x eq "SIG") {
+    if ($x !~ /^\w+$/ || $x eq "_" && $n->{"sig"} eq "%" && topic_refs($c) || $x eq "ENV" || $x eq "INC" || $x eq "SIG") {
         my $t = special_var($c, $n);
         if ($t ne "") { return $t; }
     }
@@ -593,11 +650,15 @@ func key_value($c, $s) {
     return gen($c, $s);
 }
 
+# Is %_ kept behind a reference? A module may say *_ = $hashref.
+func topic_refs($c) { return $c->{"module"} || $c->{"libs"} || $c->{"p"}->{"src"} =~ /\*_\s*=/ ? 1 : 0; }
+
 func gen_elem($c, $n) {
     my $b = $n->{"base"};
     if (!$n->{"arrow"} && $b->{"k"} eq "var") {
         my $x = $b->{"name"};
         if ($n->{"k"} eq "key") {
+            if ($x eq "_" && topic_refs($c)) { return "\$" . p5($c, "topic_h") . "->{" . key_text($c, $n->{"sub"}) . "}"; }
             if ($x eq "ENV") { return "core::getenv(" . key_value($c, $n->{"sub"}) . ")"; }
             if ($x eq "+") { return "named_captures()->{" . key_text($c, $n->{"sub"}) . "}"; }
             if ($x eq "INC") { return p5($c, "inc") . "(" . key_value($c, $n->{"sub"}) . ")"; }
@@ -627,7 +688,7 @@ func inner($c, $n) { return $n->{"sub"} ? gen($c, $n->{"sub"}) : ""; }
 
 func gen_slice($c, $n) {
     my $b = $n->{"base"};
-    my $t = gen($c, $b);
+    my $t = $n->{"br"} ne "[" && $b->{"k"} eq "var" && $b->{"name"} eq "_" && topic_refs($c) ? "@{\$" . p5($c, "topic_h") . "}" : gen($c, $b);
     if ($n->{"sig"} eq "%") { return kv_slice($c, $n, "@" . substr($t, 1)); }
     return $t . ($n->{"br"} eq "[" ? "[" : "{") . ($n->{"sub"} ? key_text($c, $n->{"sub"}) : "()") . ($n->{"br"} eq "[" ? "]" : "}");
 }
@@ -710,6 +771,7 @@ func gen_bw($c, $n) {
     if (defined($c->{"consts"}->{$w})) { return $c->{"consts"}->{$w} eq "c" ? $w : $w . "()"; }
     if ($c->{"imp"}->{$w} && P2S::Convert::made_later($c, $c->{"imp"}->{$w}, $w)) { return p5($c, "undefined") . "(\"" . $c->{"imp"}->{$w} . "::" . $w . "\")"; }
     if ($c->{"imp"}->{$w}) { return imported($c, $n, $w, undef); }
+    if ($w =~ /^(.+)::(\w+)$/) { my $lm = $1; my $lf = $2; if (!$c->{"subs"}->{$w} && P2S::Convert::made_later($c, $lm, $lf)) { return p5($c, "undefined") . "(\"" . $w . "\")"; } }
     if ($w eq "write" && !$c->{"subs"}->{$c->{"pkg"} . "::write"}) { return unsupported($c, $n, "write (a format)"); }
     if ($w =~ /^(.*)::([a-z_]\w*)$/) { my $m = $1; my $f = $2; if (P2S::Convert::knows_names($m)) { $c->{"qual"} = 1; return imported2($c, $n, $m, $f); } }
     if ($w =~ /^[a-z_]\w*$/ && !$n->{"cls"}) { return $w . "()"; }
@@ -803,6 +865,9 @@ func gen_asg($c, $n) {
             return "(" . gen($c, $l->{"c"}) . " ? " . gen($c, $xx) . " : " . gen($c, $yy) . ") = " . gen($c, $r);
         }
     }
+    if ($l->{"k"} eq "local" && $n->{"op"} eq "=" && $l->{"e"}->{"k"} eq "var" && $l->{"e"}->{"sig"} eq "%" && $l->{"e"}->{"name"} eq "_" && topic_refs($c)) {
+        return "local \$" . p5($c, "topic_h") . " = {" . ($r->{"k"} eq "paren" ? ($r->{"e"} ? gen($c, $r->{"e"}) : "") : gen($c, $r)) . "}";
+    }
     if ($l->{"k"} eq "local" && $n->{"op"} eq "=" && $l->{"e"}->{"k"} eq "paren" && $l->{"e"}->{"e"} && $l->{"e"}->{"e"}->{"k"} eq "list") {
         # local (@a, $b) = LIST;
         my @lv = map { gen($c, $_) } @{$l->{"e"}->{"e"}->{"kids"}};
@@ -867,6 +932,7 @@ func gen_asg($c, $n) {
     if ($n->{"want"} eq "b" && $r->{"k"} eq "rl" && !$r->{"plain"} && $n->{"loop"}) { return "defined(" . gen($c, $l) . " = " . gen($c, $r) . ")"; }
     if ($n->{"loop"} && $r->{"k"} eq "call" && ($r->{"name"} eq "readdir" || $r->{"name"} eq "shift" && 0)) { return "defined(" . gen($c, $l) . " = " . gen($c, $r) . ")"; }
     if ($l->{"k"} eq "my" && $l->{"word"} eq "state") { return state_init($c, $n); }
+    if ($n->{"op"} eq "=" && $n->{"want"} eq "v" && $l->{"k"} ne "local" && has_pos($c, pos_key($l))) { return p5($c, "no_pos") . "(\\(" . generic($c, $n) . "))"; }
     return generic($c, $n);
 }
 
@@ -889,6 +955,8 @@ func glob_sub($c, $n, $l, $r, $loc) {
 }
 
 func glob_assign($c, $n, $l, $r, $loc) {
+    # *_ = $ref: here a hash, %_
+    if ($l->{"k"} eq "var" && $l->{"name"} eq "_") { return ($loc ? "local " : "") . "\$" . p5($c, "topic_h") . " = " . gen($c, $r); }
     # any glob whose function names were found: a table of the functions
     my $names = P2S::Convert::glob_names($l, $c->{"pkg"}, $c->{"loops"} // {});
     my $any = "";
@@ -942,6 +1010,7 @@ func gen_local($c, $n) {
     my $e = $n->{"e"};
     if ($e->{"k"} eq "slice" || $e->{"k"} eq "pslice") { return unsupported($c, $n, "local on a slice"); }
     if ($e->{"k"} eq "var" && $e->{"name"} eq "ARGV" && $e->{"sig"} eq "@") { warn_at($c, $n, "local \@ARGV: the old list does not come back by itself"); return "\@ARGV"; }
+    if ($e->{"k"} eq "var" && $e->{"sig"} eq "%" && $e->{"name"} eq "_" && topic_refs($c)) { return "local \$" . p5($c, "topic_h") . " = {}"; }
     if ($e->{"k"} eq "var" && $e->{"sig"} eq "*") { return "local \$" . $e->{"name"}; }
     if ($e->{"k"} eq "paren" && $e->{"e"} && $e->{"e"}->{"k"} eq "list") {
         # local ($., $@, $!): what Strada has as a variable
@@ -1315,6 +1384,8 @@ func gen_sub($c, $n) {
     $c->{"pkg"} = $pkg;
     my $isave = $c->{"insub"};
     $c->{"insub"} = $n;
+    my $bsave = $c->{"blkpkg"};
+    $c->{"blkpkg"} = 0;
     my $used = ($short =~ /^[A-Z]+$/ && $short ne "DESTROY") || $c->{"valused"}->{$short} || $c->{"module"} || $c->{"refd"}->{$short} ? 1 : 0;
     tail($c, $n->{"body"}->{"kids"}, $used);
     my $plan = $n->{"plan"};
@@ -1330,6 +1401,7 @@ func gen_sub($c, $n) {
             if ($v->{"op"}) { $head .= "\n    \$" . $v->{"name"} . " " . $v->{"op"} . "= " . gen($c, $v->{"def"}) . ";"; }
             if ($v->{"sdef"} && $v->{"sop"} ne "=") { $head .= "\n    \$" . $v->{"name"} . " " . $v->{"sop"} . " " . gen($c, $v->{"sdef"}) . ";"; }
         }
+        if ($c->{"poskeys"}) { $head .= forget_pos($c, [map { $_->{"name"} } grep { $_->{"sig"} eq "\$" && defined($_->{"name"}) } @{$plan->{"vars"}}]); }
         $t .= sub_body($c, $n->{"body"}, $plan->{"drop"}, $head);
     }
     else {
@@ -1344,6 +1416,7 @@ func gen_sub($c, $n) {
     if ($over) { $t .= "\nfunc " . sub_word($c, $short) . " { return (\$glob_code{\"" . $short . "\"} // \\&" . sub_word($c, $short) . "_perl)->(\@_); }"; }
     $c->{"pkg"} = $save;
     $c->{"insub"} = $isave;
+    $c->{"blkpkg"} = $bsave;
     return { pkg => $pkg, text => $t };
 }
 
@@ -1572,8 +1645,18 @@ func topic_call($c, $n, $name) {
     return call_text($c, $n, $name);
 }
 
+# One value of a call. Strada's scalar() counts what an array reference
+# refers to; an assignment keeps the reference.
+func one_value($c, $a) {
+    if ($a->{"k"} ne "meth" && $a->{"k"} ne "indirect" && ($a->{"k"} ne "call" || P2S::Parser::is_builtin($a->{"name"}))) { return "scalar(" . gen($c, $a) . ")"; }
+    $c->{"rxn"}++;
+    return "(my \$one" . $c->{"rxn"} . " = " . gen($c, $a) . ")";
+}
+
 func scalar_arg($c, $a) {
+    P2S::Analyze::ctx($c, $a, "s");
     my $x = P2S::Analyze::arg_count($a);
+    if ($x != 1) { return one_value($c, $a); }
     if ($a->{"k"} eq "bin" && $a->{"op"} eq "=~") { return gen($c, $a); }
     if ($x == 1) { return gen($c, $a); }
     if ($a->{"k"} eq "tern" || $a->{"k"} eq "bin") { return "scalar(" . gen($c, $a) . ")"; }
@@ -1609,6 +1692,12 @@ func gen_call($c, $n) {
     if ($c->{"imp"}->{$f} && P2S::Convert::made_later($c, $c->{"imp"}->{$f}, $f)) { return p5($c, "undefined") . "(\"" . $c->{"imp"}->{$f} . "::" . $f . "\"" . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
     if ($c->{"imp"}->{$f}) { return imported($c, $n, $f, $n); }
     if (defined($c->{"consts"}->{$c->{"pkg"} . "::" . $f}) || defined($c->{"consts"}->{$f})) { my $q = $c->{"consts"}->{$c->{"pkg"} . "::" . $f} // $c->{"consts"}->{$f}; return $q eq "c" ? $f : $f . "()"; }
+    # the count of what an array reference refers to is Strada's scalar(REF)
+    if ($f eq "scalar" && $n->{"args"} && $n->{"want"} ne "b") {
+        my $ov = $n->{"args"};
+        while ($ov->{"k"} eq "paren" && $ov->{"e"}) { $ov = $ov->{"e"}; }
+        if ($ov->{"k"} eq "meth" || $ov->{"k"} eq "call" && $c->{"subs"}->{$ov->{"name"} =~ /::/ ? $ov->{"name"} : $c->{"pkg"} . "::" . $ov->{"name"}}) { return one_value($c, $ov); }
+    }
     # scalar(A, B): the comma operator
     if ($f eq "scalar" && scalar(@{P2S::Analyze::args_of($n)}) > 1) { return "scalar((" . gen($c, $n->{"args"}) . ")[-1])"; }
     if ($f =~ /^(.*)::(\w+)$/) {
@@ -1632,6 +1721,7 @@ func gen_call($c, $n) {
         if ($f eq "Clone::clone") { return "clone(" . gen($c, $n->{"args"}) . ")"; }
         if (!$c->{"subs"}->{$f} && ($f eq "Cwd::getdcwd" || $m =~ /^(?:Win32|VMS|MacPerl|Mac|OS2|B)(?:::|$)/ && $s ne "perlstring")) { return p5($c, "undefined") . "(\"" . $f . "\"" . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
         if ($m eq "bigint" || $m eq "bignum") { return unsupported($c, $n, $f); }
+        if (!$c->{"subs"}->{$f} && P2S::Convert::made_later($c, $m, $s)) { return p5($c, "undefined") . "(\"" . $f . "\"" . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
         if ($f eq "overload::StrVal") { return p5($c, "strval") . "(" . gen($c, $n->{"args"}) . ")"; }
         if ($f eq "overload::Overloaded" || $f eq "overload::Method") { return p5($c, "overloaded") . "(" . gen($c, $n->{"args"}) . ")"; }
         if ($f =~ /^(?:XSLoader|DynaLoader|Exporter)::/) { return "1"; }
@@ -1993,7 +2083,7 @@ func imported2($c, $n, $m, $f) {
     if ($m eq "Test") {
         # the old module Test: ok(GOT, EXPECTED) compares
         my $na = scalar(@{P2S::Analyze::args_of($n)});
-        if ($f eq "ok" && $na == 1) { return "Test::ok(scalar(" . gen($c, $n->{"args"}) . "))"; }
+        if ($f eq "ok" && $na == 1) { return "Test::ok(" . one_value($c, $n->{"args"}) . ")"; }
         return p5($c, $f eq "ok" ? "test_eq" : "test_" . $f) . "(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")";
     }
     if ($m eq "Test::More" || $m eq "Test::Simple") { return gen_test($c, $n, $f, $t); }
@@ -2003,6 +2093,7 @@ func imported2($c, $n, $m, $f) {
     if ($m eq "Carp") {
         # a warning goes to $SIG{__WARN__}
         if (($f eq "carp" || $f eq "cluck") && ($c->{"loose"} || $c->{"p"}->{"src"} =~ /__WARN__/)) { return call_text($c, $n, p5($c, "carp")); }
+        if (($f eq "croak" || $f eq "confess") && $c->{"diesig"}) { return p5($c, "die") . "(" . call_text($c, $n, $f eq "croak" ? "Carp::shortmess" : "Carp::longmess") . ")"; }
         return call_text($c, $n, $t);
     }
     # sub name($): one value is wanted of each argument
@@ -2094,9 +2185,13 @@ func gen_meth($c, $n) {
 
 func gen_block($c, $b, $drop) {
     my $int = $c->{"integer"};
+    my $pk = $c->{"pkg"};
+    my $bp = $c->{"blkpkg"};
     $c->{"inblk"}++;
-    my $t = "{" . gen_stmts($c, $b->{"kids"}) . ws_text(toks($c)->[$b->{"b"}]) . "}";
+    my $t = "{" . ($b->{"front"} // "") . gen_stmts($c, $b->{"kids"}) . ws_text(toks($c)->[$b->{"b"}]) . "}";
     $c->{"inblk"}--;
+    $c->{"pkg"} = $pk;
+    $c->{"blkpkg"} = $bp;
     $c->{"integer"} = $int;
     return $t;
 }
@@ -2169,6 +2264,7 @@ func gen_stmts($c, $l) {
         if (!defined($t)) { $t = gen_stmt($c, $st); }
         if ($t eq "") { $out .= drop_ws($w); next; }
         $out .= $w . $t;
+        if ($c->{"poskeys"}) { $out .= forget_pos($c, list_names($st)); }
     }
     return $out;
 }
@@ -2290,12 +2386,15 @@ func gen_foreach($c, $n) {
         # for $/ (LIST): the variable has each value for one round
         my $v = "sep" . ++$c->{"rxn"};
         my $b = gen_block($c, $n->{"body"}, 0);
-        return $tk->[$n->{"a"}]->{"t"} . " my \$" . $v . " (" . $l . ") { local " . gen($c, $n->{"kids"}->[0]) . " = \$" . $v . ";" . substr($b, 1);
+        # print does not see a $\ that is a loop variable (Perl)
+        my $q = $n->{"var"} eq "\\" ? " local \$" . p5($c, "ORS") . "_loop = 1;" : "";
+        return $tk->[$n->{"a"}]->{"t"} . " my \$" . $v . " (" . $l . ") { local " . gen($c, $n->{"kids"}->[0]) . " = \$" . $v . ";" . $q . substr($b, 1);
     }
     if ($n->{"cont"}) { warn_at($c, $n, "the continue block of this loop does not run after next"); }
     my $v = "";
     if ($n->{"var"}) { my $x = $n->{"kids"}->[0]; $v = ($n->{"decl"} ? "my " : "") . "\$" . plain_name($c, $x) . " "; }
     my $w = $tk->[$n->{"a"}]->{"t"};
+    if ($c->{"poskeys"}) { $n->{"body"}->{"front"} = forget_pos($c, [$n->{"var"} ? plain_name($c, $n->{"kids"}->[0]) : "_"]); }
     if ($n->{"var"} && $n->{"list"}) {
         my $wl = P2S::Convert::word_list($n->{"list"});
         if (scalar(@{$wl // []})) { my %lp = %{$c->{"loops"} // {}}; $lp{$n->{"var"}} = $wl; $c->{"loops"} = \%lp; }
@@ -2458,7 +2557,19 @@ func gen_stmt($c, $n) {
         my $cond = $ek eq "match" || ($ek eq "bin" && $e->{"op"} ne "." && $e->{"op"} ne "+" && $e->{"op"} ne "-") || ($ek eq "un" && ($e->{"op"} eq "!" || $e->{"op"} eq "not")) || $ek eq "ft" || ($ek eq "call" && ($e->{"name"} eq "defined" || $e->{"name"} eq "exists")) ? gen($c, $e) : p5($c, "smartmatch") . "(\$_, " . ref_or_value($c, $e) . ")";
         return "if (" . $cond . ") " . $t;
     }
-    if ($k eq "package") { warn_at($c, $n, "a package statement inside a block"); return ""; }
+    if ($k eq "package") {
+        my $pk = $c->{"pkg"};
+        $c->{"pkg"} = $n->{"name"};
+        # the statements of the block stay where they are: they name the
+        # package's variables in full
+        my $bs = $c->{"blkpkg"};
+        $c->{"blkpkg"} = 1;
+        if (!$n->{"body"}) { return ""; }
+        my $t = gen_block($c, $n->{"body"}, 0);
+        $c->{"blkpkg"} = $bs;
+        $c->{"pkg"} = $pk;
+        return $t;
+    }
     if ($k eq "phase" && (($n->{"depth"} // 0) > 0 || $n->{"name"} eq "END" && $c->{"inblk"})) {
         if ($n->{"name"} eq "END") { return p5($c, "at_end") . "(func " . gen_block($c, $n->{"body"}, 0) . ");"; }
         return gen_block($c, $n->{"body"}, 0);

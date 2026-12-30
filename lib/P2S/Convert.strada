@@ -565,6 +565,7 @@ func note_globs($c, $n, $pkg, $loops) {
         if ($l->{"k"} eq "local") { $l = $l->{"e"}; }
         foreach my $f (@{glob_names($l, $pkg, $loops)}) {
             if ($f =~ /^\Q$pkg\E::(\w+)$/ && $c->{"imp"}->{$1}) { next; }
+            if ($f =~ /::_$/) { next; }      # *_ = $hashref
             if ($f =~ /^(.*)::(\w+)$/ && $c->{"pkgs"}->{$1} || $f =~ /^main::/) { $c->{"globsubs"}->{$f} = 1; }
         }
     }
@@ -679,6 +680,12 @@ func collect_pkgs($c, $kids) {
 }
 
 func convert($src, $file, $opt) {
+    my $r = convert_once($src, $file, $opt);
+    if (scalar(keys(%{$r->{"posd"}}))) { my %o = (%{$opt}, poskeys => $r->{"posd"}); $r = convert_once($src, $file, \%o); }
+    return $r;
+}
+
+func convert_once($src, $file, $opt) {
     $src = P2S::Source::prepare(P2S::Source::with_required($src, $file));
     my $dir = core::dirname($file);
     my $p = P2S::Parser::new_parser($src, $file, 1);
@@ -696,6 +703,10 @@ func convert($src, $file, $opt) {
     collect_pkgs($c, $tree->{"kids"});
     # Test::More's names stay the program's own when it defines them
     if ($opt->{"loose"}) { $c->{"loose"} = 1; $c->{"sym"} = 1; }
+    $c->{"posd"} = {};
+    $c->{"poskeys"} = $opt->{"poskeys"};
+    $c->{"libs"} = $opt->{"libs"} // 0;
+    $c->{"diesig"} = $opt->{"diesig"} || $src =~ /__DIE__/ ? 1 : 0;     # $SIG{__DIE__} sees croak too
     $c->{"datafh"} = $opt->{"datafh"} // $c->{"loose"};     # other modules read this file's DATA
     P2S::Analyze::analyze($c, $tree);
     foreach my $f (keys(%{$c->{"subs"}})) { if ($f =~ /::(\w+)$/) { $c->{"methsubs"}->{$1} = 1; } }
@@ -731,7 +742,7 @@ func convert($src, $file, $opt) {
     my $tail = P2S::Gen::ws_text($p->{"toks"}->[$tree->{"b"}]);
     my $text = assemble($c, $o, $tail);
     my @ws = sort { $a->{"line"} <=> $b->{"line"} } @{$c->{"warnings"}};
-    return { text => $text, warnings => \@ws, modules => $c->{"mods"}, helpers => scalar(keys(%{$c->{"helpers"}})) > 0 ? 1 : 0 };
+    return { text => $text, posd => $c->{"posd"}, warnings => \@ws, modules => $c->{"mods"}, helpers => scalar(keys(%{$c->{"helpers"}})) > 0 ? 1 : 0 };
 }
 
 func assemble($c, $o, $tail) {
@@ -801,7 +812,7 @@ func assemble($c, $o, $tail) {
     my $body0 = join("\n", map { $_->{"text"} } @items);
     if ($c->{"plan"}) { $main = "\nTest::plan(" . $c->{"plan"} . ");" . $main; }
     foreach my $m (sort(keys(%{$c->{"adduse"}}))) { if (!$c->{"useseen"}->{$m} && !$c->{"pkgs"}->{$m}) { $uses .= ($m eq "POSIX" ? "use POSIX;" : use_text($c, $m, 0)) . "\n"; } }
-    my $anymods = $c->{"module"};
+    my $anymods = $c->{"module"} || $c->{"libs"};    # cpan2strada: the module under test may be loaded by require
     foreach my $m (keys(%{$c->{"mods"}})) { if ($c->{"mods"}->{$m} ne "") { $anymods = 1; } }
     if ($anymods && !$c->{"module"}) { $uses .= "use lib \"lib\";\n"; }
     my $helpers = scalar(keys(%{$c->{"helpers"}})) > 0 ? 1 : 0;
