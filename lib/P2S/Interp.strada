@@ -85,6 +85,7 @@ func expr_end($s, $i, $mode) {
         elsif ($c eq "&") { return $j + 1; }
         elsif ($c eq "^" && ch($s, $j + 1) =~ /^[A-Z]/ && $mode ne "re") { return $j + 2; }
         elsif ($c eq "+" && ch($s, $j + 1) eq "{") { }
+        elsif ($mode eq "re" && $c eq ";") { return $j + 1; }
         elsif ($mode ne "re" && $c ne "" && index("@!0,.;/\\+`'", $c) >= 0) {
             $j++;
             if ($c ne "@" && $c ne "!") { return $j; }

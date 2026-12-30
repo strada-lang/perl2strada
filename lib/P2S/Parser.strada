@@ -1108,8 +1108,8 @@ func parse_postfix($p) {
             next;
         }
         my $kd = $e->{"k"};
-        # $h {key}, $a [1]
-        if (!$deref && $t->{"ws"} =~ /^[ \t]+$/ && $kd eq "var" && $e->{"sig"} eq "\$" && ($o eq "{" || $o eq "[")) { $t->{"ws"} = ""; }
+        # $h {key}, $a [1], $$x [0], @$x {qw(a b)}, @_ [1 .. 3]
+        if (!$deref && $t->{"ws"} =~ /^[ \t]+$/ && ($kd eq "var" || $kd eq "cast") && ($e->{"sig"} eq "\$" || $e->{"sig"} eq "@") && ($o eq "{" || $o eq "[")) { $t->{"ws"} = ""; }
         if ($t->{"ws"} eq "" || $deref) {
             my $can = $deref || (($kd eq "var" || $kd eq "cast") && $e->{"sig"} eq "\$");
             if ($can && $o eq "[") { take($p, 0); my $s = parse_expr($p, 0); expect($p, "]"); $e = sub_node($p, "idx", $a, $e, $s, 0); $deref = 1; next; }

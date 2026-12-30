@@ -47,7 +47,9 @@ my %DEFAULT = (
 );
 my %TAGS = ("Fcntl" => "LOCK_SH LOCK_EX LOCK_NB LOCK_UN SEEK_SET SEEK_CUR SEEK_END", "POSIX" => "");
 my %BLOCKFN = map { $_ => 1 } qw(first any all none notall reduce reductions sum_by max_by min_by pairmap pairgrep pairfirst uniq_by sort_by nsort_by
-    first_index firstidx last_index lastidx indexes part partition_by apply after before firstval first_value lastval last_value natatime_ bsearch true false_);
+    first_index firstidx last_index lastidx only_index onlyidx indexes part partition_by apply after after_incl before before_incl
+    firstval first_value lastval last_value onlyval only_value firstres first_result lastres last_result onlyres only_result
+    one any_u all_u none_u notall_u one_u bsearch bsearchidx bsearch_index lower_bound upper_bound equal_range reduce_0 reduce_1 reduce_u pairwise slide true false);
 my %CONSTFN = map { $_ => 1 } qw(LOCK_SH LOCK_EX LOCK_NB LOCK_UN SEEK_SET SEEK_CUR SEEK_END O_RDONLY O_WRONLY O_RDWR O_CREAT O_EXCL O_TRUNC O_APPEND O_NONBLOCK
     LONG_MAX LONG_MIN DBL_MAX DBL_MIN DBL_EPSILON INT_MAX INT_MIN UINT_MAX WNOHANG EXIT_SUCCESS EXIT_FAILURE pi EINTR ENOENT EACCES EEXIST EAGAIN);
 
@@ -71,7 +73,18 @@ func unknown_module($c, $m) {
 func made_later($c, $m, $f) {
     if ($MAPPED{$m} || $PRAGMA{$m} || $c->{"pkgs"}->{$m}) { return 0; }
     my $i = module_info($c, $m);
+    # (the module's own import() makes it in the package that uses it)
+    if ($i && $i->{"dyn"} && $i->{"import"} && ($c->{"imp"}->{$f} // "") eq $m && !$i->{"subs"}->{$f} && !$i->{"from"}->{$f} && !scalar(grep { $_ eq $f } @{$i->{"export"}}, @{$i->{"ok"}})) { return 1; }
     return $i && $i->{"dyn"} && !$i->{"subs"}->{$f} && !$i->{"from"}->{$f} && !$i->{"subs"}->{"AUTOLOAD"} ? 1 : 0;
+}
+
+# the full name of an imported function that is made while the program runs:
+# in the package that uses it when the module's own import() puts it there
+func made_name($c, $f) {
+    my $m = $c->{"imp"}->{$f};
+    my $i = module_info($c, $m);
+    my $there = $i && $i->{"import"} && !scalar(grep { $_ eq $f } @{$i->{"export"}}, @{$i->{"ok"}}) ? 1 : 0;
+    return ($there ? $c->{"pkg"} // "main" : $m) . "::" . $f;
 }
 
 func need_module($c, $m) {
@@ -93,6 +106,27 @@ func maybe_modules($c) {
         if ($seen{$m}++ || $HAVE{$m} || $MAPPED{$m} || $PRAGMA{$m}) { next; }
         if ($c->{"module"} && $m eq ($c->{"pkg"} // "")) { next; }
         need_module($c, $m);
+    }
+    # "Regexp::Common::$_", __PACKAGE__ . "::$name": every module below it.
+    # They are read after this file, whose variables they may need.
+    my %pre;
+    while ($s =~ /["'](?:require\s+|use\s+)?((?:[A-Z]\w*::)+)(?:\$|\{|["'])/g) { $pre{$1} = 1; }
+    if ($s =~ /__PACKAGE__\s*\.\s*["']::["'\$]/ && ($c->{"pkg"} // "main") ne "main") { $pre{$c->{"pkg"} . "::"} = 1; }
+    foreach my $q (sort(keys(%pre))) {
+        my $rel = $q;
+        $rel =~ s/::/\//g;
+        foreach my $d (@{$c->{"dirs"}}) {
+            if (!(-d $d . "/" . $rel)) { next; }
+            my @f = core::readdir($d . "/" . $rel);
+            foreach my $f (sort(@f)) {
+                if ($f !~ /^(\w+)\.pm$/) { next; }
+                my $m = $q . $1;
+                if ($seen{$m} || $HAVE{$m} || $MAPPED{$m} || $PRAGMA{$m} || $c->{"used"}->{$m} || $c->{"pkgs"}->{$m} || !module_info($c, $m)) { next; }
+                $seen{$m} = 1;
+                $c->{"lateuse"}->{$m} = 1;
+                $c->{"mods"}->{$m} = module_info($c, $m)->{"path"};
+            }
+        }
     }
 }
 
@@ -179,6 +213,12 @@ func module_info($c, $m) {
             my %subs = %consts;
             while ($s =~ /^\s*(?:sub\s+|\*)(\w+)\b/mg) { $subs{$1} = 1; }
             my $dyn = $s =~ /^\s*\*\{/m ? 1 : 0;      # makes functions while it runs
+            # variables it hands to every user: @EXPORT = qw($DEBUG) and, in an
+            # import() of its own, *{caller() . "::RE"} = \%RE
+            my @evars;
+            while ($s =~ /\@EXPORT\s*=\s*(?:qw\s*[\(\[\{\/<|]([^\)\]\}\/>|]*)|\(([^)]*)\))/g) { my $l = $1 // $2 // ""; $l =~ s/^\s*qw\s*[\(\[\{\/]//; $l =~ s/['",]/ /g; push(@evars, grep { /^[\$\@%]\w+$/ } split(" ", $l)); }
+            my @gvars;
+            if ($s =~ /\bsub\s+import\b/) { while ($s =~ /\*\{[^{};=]*(?:\{\w+\}[^{};=]*)?::(\w+)["']\s*\}\s*=\s*\\\s*([\$\@%])\1\s*;/g) { push(@gvars, $2 . $1); } }
             # Other::Module->import(@EXPORT): its functions are handed on
             my %from;
             $c->{"modinfo"}->{$m} = undef;      # modules that name each other
@@ -191,7 +231,7 @@ func module_info($c, $m) {
                 foreach my $f (keys(%{$oi->{"proto"}})) { $proto{$f} //= $oi->{"proto"}->{$f}; }
                 foreach my $f (keys(%{$oi->{"consts"}})) { $consts{$f} //= 1; }
             }
-            $r = { from => \%from, subs => \%subs, dyn => $dyn, path => $p, export => \@e, ok => \@k, consts => \%consts, proto => \%proto, import => $s =~ /\bsub\s+import\b/ ? 1 : 0 };
+            $r = { evars => \@evars, gvars => \@gvars, from => \%from, subs => \%subs, dyn => $dyn, path => $p, export => \@e, ok => \@k, consts => \%consts, proto => \%proto, import => $s =~ /\bsub\s+import\b/ ? 1 : 0 };
             last;
         }
     }
@@ -243,6 +283,9 @@ func on_use($c, $p, $n) {
     if ($m eq "Scalar::Util" && $l) { foreach my $w (@{$l}) { if ($w =~ /^(?:blessed|reftype|refaddr|looks_like_number|weaken|readonly|isweak|openhandle)$/) { $p->{"protos"}->{$w} = "\$"; } } }
     if ($m eq "POSIX" && $l && scalar(grep { $_ =~ /^:/ } @{$l})) { foreach my $w (split(" ", "LC_ALL LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES setlocale localeconv")) { $c->{"imp"}->{$w} = $m; $p->{"known"}->{$w} = 1; if ($w =~ /^LC/) { $p->{"protos"}->{$w} = "0"; } } }
     my @def = $info ? @{$info->{"export"}} : split(" ", $DEFAULT{$m} // "");
+    if ($info) {
+        foreach my $w (!$l ? @{$info->{"evars"}} : (), !$l || scalar(@{$l}) ? @{$info->{"gvars"}} : ()) { $c->{"impvar"}->{$w} = $m; }
+    }
     if (!$l) { @names = @def; }
     else {
         foreach my $w (@{$l}) {
@@ -384,6 +427,14 @@ func gen_overload($c, $n) {
         my $v = $k[$i + 1];
         if ($op eq "fallback") { push(@o, "\"fallback\" => " . ($v->{"k"} eq "call" ? "1" : P2S::Gen::gen($c, $v))); next; }
         if (index(" + - * / % ** x . \"\" == != < > <= >= <=> eq ne cmp neg ! ~ bool 0+ abs lt gt le ge ", " " . $op . " ") < 0) {
+            if ($op eq "<>" || $op =~ /^[&\@%\$]\{\}$/) {
+                # P5::line and overload::Method find these; @$obj is not turned into a call
+                P2S::Gen::p5($c, "op");
+                my $h = P2S::Gen::gen($c, $v);
+                if ($v->{"k"} eq "str") { $h = "\\&" . $c->{"pkg"} . "::" . P2S::Gen::sub_word($c, $v->{"tok"}->{"body"}); }
+                $fns .= "BEGIN { P5::op(\"" . $c->{"pkg"} . "\", " . ($op =~ /\$/ ? "'" . $op . "'" : "\"" . ($op =~ /^\@/ ? "\\" : "") . $op . "\"") . ", " . $h . "); }\n";
+                if ($op eq "<>") { next; }
+            }
             if ($op !~ /=$/) { P2S::Analyze::warn_at($c, $n->{"line"}, "overloading " . $op . " is not supported and is left out"); }
             next;
         }
@@ -465,6 +516,15 @@ func gen_use($c, $n) {
         return "use Test;";
     }
     if ($PRAGMA{$m} || $MAPPED{$m}) { return ""; }
+    my $i = $c->{"pkgs"}->{$m} || $HAVE{$m} || $ALIAS{$m} ? undef : module_info($c, $m);
+    if ($i && $i->{"import"} && $n->{"args"}) {
+        # the module's own import() gets the list, from every package
+        my $u = use_text($c, $m, $line);
+        my $t = P2S::Gen::gen($c, $n->{"args"});
+        $c->{"useseen"}->{$m} = 1;
+        $u =~ s/;$//;
+        return $u . " " . ($t =~ /^\(.*\)$/s && $n->{"args"}->{"k"} ne "list" ? $t : "(" . $t . ")") . ";";
+    }
     if ($c->{"pkgs"}->{$m} || $c->{"useseen"}->{$m}) { return ""; }
     $c->{"useseen"}->{$m} = 1;
     return use_text($c, $m, $line);
@@ -955,6 +1015,13 @@ func assemble($c, $o, $tail) {
     }
     foreach my $q (sort(keys(%decl))) { if (!$done->{$q}) { $body = ($q eq "main" ? "" : "package " . $q . ";\n") . join("\n", @{$decl{$q}}) . "\n" . ($q eq "main" ? "" : "package main;\n") . $body; } }
     if ($anymods && !$c->{"module"}) { $body =~ s/(^|\n)use lib "lib";(?=\n)/$1/; }
+    my $late = join("", map { "use " . $_ . " ();\n" } sort(keys(%{$c->{"lateuse"} // {}})));
+    if ($late ne "") {
+        $body = "BEGIN { P5::late(qw(" . join(" ", sort(keys(%{$c->{"lateuse"}}))) . ")); }\n\n" . $body;
+        if ($uses !~ /(^|\n)use P5;/) { $uses .= "use P5;\n"; }
+        if ($c->{"module"}) { $body =~ s/\s+$//; $body .= "\n\n# modules that are asked for by a name made while the program runs\n" . $late; }
+        else { $uses .= $late; }
+    }
     $body =~ s/^\n+//;
     $text = ($c->{"header"} // "") . (($c->{"header"} // "") ne "" ? "\n" : "") . ($uses ne "" ? $uses . ($body =~ /^use / ? "" : "\n") : "") . $body;
     if (P2S::Gen::only_comments($tail)) { $text =~ s/\n+$//; $tail =~ s/\s+$//; $text .= $tail . "\n"; }
