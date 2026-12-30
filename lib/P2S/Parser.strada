@@ -1096,6 +1096,7 @@ func parse_postfix($p) {
             if (is_op($p, "(")) { $args = parse_call_args($p); $paren = 1; }
             my @kids = ($e);
             if ($args) { push(@kids, $args); }
+            if ($m->{"k"} eq "v") { my $vn = node($p, "var", $ma, []); $vn->{"sig"} = $m->{"sig"}; $vn->{"name"} = $m->{"name"}; push(@kids, $vn); }
             my $n = node($p, "meth", $a, \@kids);
             $n->{"inv"} = $e;
             $n->{"mtok"} = $ma;

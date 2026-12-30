@@ -223,7 +223,15 @@ func byte_codes($c, $s) {
     return $out;
 }
 
+# Without `use utf8` a text with non-ASCII characters is bytes in Perl. That
+# only shows where the program decodes it.
 func gen_str($c, $n) {
+    my $s = gen_str0($c, $n);
+    if ($s !~ /[^\x00-\x7f]/ || $c->{"p"}->{"src"} !~ /\bdecode(?:_utf8)?\b/ || $c->{"p"}->{"src"} =~ /^\s*use\s+utf8\b/m) { return $s; }
+    return "core::pack(\"a*\", " . $s . ")";
+}
+
+func gen_str0($c, $n) {
     my $t = $n->{"tok"};
     if (!$t->{"interp"}) {
         if ($t->{"op"} eq "" && $t->{"body"} =~ /^(?:[^\\]|\\.)$/) {
@@ -762,7 +770,17 @@ func full_name($c, $t) {
     return "((" . $t . ") =~ /::/ ? (" . $t . ") : \"" . $c->{"pkg"} . "::\" . (" . $t . "))";
 }
 
+# $Pkg::{NAME}, an entry of a symbol table: "Pkg::NAME", or ""
+func glob_entry($c, $x) {
+    if ($x->{"k"} eq "block" && scalar(@{$x->{"kids"}}) == 1 && $x->{"kids"}->[0]->{"k"} eq "expr") { $x = $x->{"kids"}->[0]->{"e"}; }
+    if (!$x || $x->{"k"} ne "key" || $x->{"arrow"} || $x->{"base"}->{"k"} ne "var" || $x->{"base"}->{"name"} !~ /^(?:\w+::)+$/) { return ""; }
+    my $k = key_value($c, $x->{"sub"});
+    if ($k !~ /^["'](\w+)["']$/) { return ""; }
+    return $x->{"base"}->{"name"} . $1;
+}
+
 func gen_cast($c, $n) {
+    if ($n->{"sig"} eq "\$") { my $ge = glob_entry($c, $n->{"e"}); if ($ge ne "") { return "\$" . $ge; } }
     my $e = $n->{"e"};
     my $s = $n->{"sig"};
     my $sy = sym_expr($c, $n);
@@ -899,6 +917,11 @@ func target_special($c, $l) {
 func gen_asg($c, $n) {
     my $l = $n->{"l"};
     my $r = $n->{"r"};
+    if ($l->{"k"} eq "local" && $l->{"e"} && $l->{"e"}->{"k"} eq "paren" && $l->{"e"}->{"e"}) {
+        # local (*A, *B) = LIST
+        my $le = $l->{"e"}->{"e"};
+        foreach my $x ($le->{"k"} eq "list" ? @{$le->{"kids"}} : ($le)) { if (($x->{"sig"} // "") eq "*") { return unsupported($c, $n, "assigning to a list of globs"); } }
+    }
     if ($c->{"integer"} && $n->{"op"} eq "/=" && ($l->{"k"} eq "var" || $l->{"k"} eq "key" || $l->{"k"} eq "idx")) {
         return gen($c, $l) . " = int(" . gen($c, $l) . " / (" . gen($c, $r) . "))";
     }
@@ -984,6 +1007,7 @@ func gen_asg($c, $n) {
         }
         return unsupported($c, $n, "assigning to a glob");
     }
+    if ($n->{"op"} eq "=" && $r->{"k"} eq "un" && $r->{"op"} eq "\\") { my $ge = glob_entry($c, $l); if ($ge ne "") { return "\$" . $ge . " = " . gen($c, $r->{"e"}); } }
     if ($n->{"op"} eq "=" && $l->{"k"} eq "idx" && $l->{"base"}->{"k"} eq "var" && $l->{"base"}->{"name"} eq "_" && !$l->{"arrow"}) {
         warn_at($c, $n, "assigning to \$_[...] does not change the caller's variable");
     }
@@ -1024,7 +1048,8 @@ func glob_assign($c, $n, $l, $r, $loc) {
     my $names = P2S::Convert::glob_names($l, $c->{"pkg"}, $c->{"loops"} // {});
     my $any = "";
     foreach my $f (@{$names}) { if ($c->{"globsubs"}->{$f} && $f =~ /^(.*)::\w+$/) { $any = $1; } }
-    if ($any eq "" || !(is_code($r) || $r->{"k"} eq "var" && ($r->{"sig"} eq "\$" || $r->{"sig"} eq "*" && $c->{"subs"}->{$r->{"name"} =~ /::/ ? $r->{"name"} : $c->{"pkg"} . "::" . $r->{"name"}}) || $r->{"k"} eq "call" || $r->{"k"} eq "meth")) { return ""; }
+    my $rk = $r->{"k"};
+    if ($any eq "" || !(is_code($r) || $rk eq "tern" && $r->{"y"}->{"k"} ne "str" && $r->{"x"}->{"k"} ne "str" || $r->{"k"} eq "var" && ($r->{"sig"} eq "\$" || $r->{"sig"} eq "*" && $c->{"subs"}->{$r->{"name"} =~ /::/ ? $r->{"name"} : $c->{"pkg"} . "::" . $r->{"name"}}) || $r->{"k"} eq "call" || $r->{"k"} eq "meth")) { return ""; }
     my $key;
     if ($l->{"k"} eq "var") { my $nm = $l->{"name"}; $nm =~ s/^.*:://; $key = "\"" . $nm . "\""; }
     elsif (scalar(@{$names}) == 1) { my $nm = $names->[0]; $nm =~ s/^.*:://; $key = "\"" . $nm . "\""; }
@@ -1476,6 +1501,7 @@ func gen_sub($c, $n) {
     }
     else {
         if ($short eq "AUTOLOAD") { $head = "\n    my \$AUTOLOAD = __PACKAGE__ . \"::\" . splice(\@_, 1, 1);"; }
+        if ($short eq "import" && $c->{"module"}) { $head = "\n    " . p5($c, "import_class") . "(\\@_, __PACKAGE__);"; }
         $t .= " " . sub_body($c, $n->{"body"}, 0, $head);
     }
     if (!$over && $c->{"dyntails"}->{$short} && $c->{"symtab"}) {
@@ -1580,6 +1606,7 @@ func gen_jump($c, $n) {
     if ($n->{"word"} eq "goto" && !$n->{"e"} && $c->{"armlabels"} && $c->{"armlabels"}->{$n->{"label"} // ""}) { return "do { \$goto_" . $n->{"label"} . " = 1; goto " . $n->{"label"} . "; }"; }
     if ($n->{"word"} eq "goto" && $n->{"e"}) {
         my $e = $n->{"e"};
+        if ($e->{"k"} eq "amp" && $e->{"name"} =~ /^Exporter::(?:import|export_to_level)$/) { return "return"; }
         if ($e->{"k"} eq "amp") { return "return " . sub_name($c, $e->{"name"}) . "(\@_)"; }
         if ($e->{"k"} eq "ampc") { return "return " . gen($c, $e->{"e"}) . "->(\@_)"; }
         return "return " . gen($c, $e) . "->(\@_)";
@@ -1831,7 +1858,8 @@ func gen_call($c, $n) {
     if ($c->{"p"}->{"lex"}->{$f}) { return "\$" . $f . "_sub->(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")"; }
     if ($n->{"block"} && $f =~ /^List::MoreUtils::(\w+)$/ && $n->{"args"}) { my $lf = $1; return imported2($c, $n, "List::MoreUtils", $lf); }
     if ($n->{"block"}) { return $f . "(" . anon_text($c, $n->{"block"}, $n->{"block"}, 0) . ($n->{"args"} ? ", " . gen($c, $n->{"args"}) : "") . ")"; }
-    if (!P2S::Parser::is_builtin($f) && $f !~ /^__/) {
+    if (!P2S::Parser::is_builtin($f) && $f !~ /^__(?:PACKAGE|FILE|LINE|SUB|END|DATA|CLASS)__$/) {
+        if ($c->{"globsubs"}->{($c->{"pkg"} // "main") . "::" . $f}) { return call_text($c, $n, sub_name($c, $f)); }
         # a function that the package gets in another file
         my $hm = P2S::Convert::home_of($c, $c->{"pkg"} // "main", $f);
         if ($hm ne ($c->{"pkg"} // "main")) { return imported2($c, $n, $hm, $f); }
@@ -2003,6 +2031,10 @@ func gen_builtin($c, $n, $f) {
         if ($x->{"k"} eq "asg" && $x->{"r"}->{"k"} eq "rl") { return "defined(" . gen($c, $x) . ")"; }
         return $n->{"paren"} ? generic($c, $n) : "defined(" . gen($c, $x) . ")";
     }
+    if ($f eq "exists" && $x) {
+        my $ge = glob_entry($c, $x);
+        if ($ge ne "") { need_symtab($c); return "(defined(\$" . $ge . ") || " . p5($c, "has_code") . "(\"" . $ge . "\"))"; }
+    }
     if (($f eq "exists" || $f eq "delete") && $x) {
         if ($x->{"k"} eq "local") { return unsupported($c, $n, "delete local"); }
         if ($x->{"k"} eq "amp") { my $q = $x->{"name"} =~ /::/ ? $x->{"name"} : $c->{"pkg"} . "::" . $x->{"name"}; return $c->{"subs"}->{$q} ? "1" : "0"; }
@@ -2012,7 +2044,9 @@ func gen_builtin($c, $n, $f) {
             if ($x->{"base"}->{"name"} eq "INC" && $f eq "delete") { return p5($c, "set_inc") . "(" . key_value($c, $x->{"sub"}) . ", undef)"; }
             if ($x->{"base"}->{"name"} eq "SIG" && $f eq "delete") { return "core::signal(" . key_value($c, $x->{"sub"}) . ", \"DEFAULT\")"; }
         }
-        return $n->{"paren"} ? generic($c, $n) : $f . "(" . gen($c, $n->{"args"}) . ")";
+        my $xt = gen($c, $n->{"args"});
+        if ($xt =~ /^\(?\s*P5::unsupported\(/) { return $xt; }
+        return $n->{"paren"} ? generic($c, $n) : $f . "(" . $xt . ")";
     }
     if ($f eq "bless") {
         if ($na == 1) { return "bless(" . gen($c, $x) . ", __PACKAGE__)"; }
@@ -2080,7 +2114,7 @@ func gen_builtin($c, $n, $f) {
     if ($f eq "sprintf" || $f eq "join") { if ($f eq "join") { mark_text($n->{"args"}); } return $n->{"paren"} ? generic($c, $n) : $f . "(" . gen($c, $n->{"args"}) . ")"; }
     if ($f eq "lc" || $f eq "uc" || $f eq "length") { mark_text($n->{"args"}); }
     if ($f eq "__SUB__" || $f eq "formline" || $f eq "syscall") { return unsupported($c, $n, $f); }
-    if ($f =~ /^__/) { return $f; }
+    if ($f =~ /^__(?:PACKAGE|FILE|LINE|SUB|END|DATA|CLASS)__$/) { return $f; }
     if ($f eq "each" || $f eq "keys" || $f eq "values") {
         if ($x && $x->{"k"} ne "var" && $x->{"k"} ne "cast" && $x->{"k"} ne "pderef") { return $f . "(%{" . gen($c, $x) . "})"; }
         if ($x && $x->{"sig"} eq "\$") { return $f . "(%{" . gen($c, $x) . "})"; }

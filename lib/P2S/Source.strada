@@ -5,6 +5,16 @@ package P2S::Source;
 
 use P2S::Parser;
 
+# use List::AllUtils qw(NAMES): which of the two modules has each name
+func list_uses($names) {
+    my @u = (); my @m = ();
+    foreach my $w (split(" ", $names)) {
+        if ($w =~ /^(?:first|sum|sum0|min|max|minstr|maxstr|reduce|reductions|shuffle|sample|product|head|tail|pairs|unpairs|pairkeys|pairvalues|pairmap|pairgrep|pairfirst|uniq|uniqnum|uniqint|uniqstr|any|all|none|notall)$/) { push(@u, $w); }
+        else { push(@m, $w); }
+    }
+    return (scalar(@u) ? "use List::Util qw(" . join(" ", @u) . ");" : "") . (scalar(@m) ? " use List::MoreUtils qw(" . join(" ", @m) . ");" : "");
+}
+
 func prepare($s) {
     $s =~ s/\r\n/\n/g;
     # compile-time hints of other modules
@@ -13,6 +23,16 @@ func prepare($s) {
     $s =~ s/^eval[ \t]*<<'(\w+)'[ \t]*unless[ \t]+defined[ \t]*\(?[ \t]*&\w+[ \t]*\)?[ \t]*;[^\n]*\n(.*?\n)\1\n/"\n" . $2 . "\n"/gmse;
     # documentation may start with any word in Perl
     $s =~ s/^=(?!(?:pod|head\d|over|item|back|begin|end|for|encoding|cut)\b)(?=[A-Za-z]\w*[ \t]*\n)/=pod /gm;
+    # modules that are List::MoreUtils (and List::Util) under another name
+    if ($s =~ /\bList::(?:SomeUtils|AllUtils)\b/ && $s !~ /^\s*package\s+List::(?:SomeUtils|AllUtils)\b/m) {
+        $s =~ s/(?<=[\n;{])([ \t]*)use[ \t]+List::AllUtils\b(?:[ \t]+[\d.]+)?\s+(?:qw\s*[(\/|{\[]([\w\s]*)[)\/|}\]]|['"](\w+)['"])\s*;/$1 . list_uses($2 \/\/ $3)/ge;
+        $s =~ s/\bList::(?:SomeUtils|AllUtils)\b/List::MoreUtils/g;
+    }
+    $s =~ s/\bCarp::Clan::(croak|confess|carp|cluck)\b/Carp::$1/g;
+    # use_ok($m = "X")
+    $s =~ s/\buse_ok[ \t]*\([ \t]*(\$\w+)[ \t]*=[ \t]*(['"][\w:]+['"])[ \t]*\)[ \t]*;/$1 . " = " . $2 . "; use_ok(" . $2 . ");"/ge;
+    # X->import("name", ...);  names given one by one, as use X gives them
+    $s =~ s/(?<=[\n;{])([ \t]*)([A-Z]\w*(?:::\w+)*)->import[ \t]*\([ \t]*(qw[ \t]*(?:\([\w\s]*\)|\|[\w\s]*\||\/[\w\s]*\/|\[[\w\s]*\])|['"]\w+['"](?:[ \t]*,[ \t]*['"]\w+['"])*)[ \t]*\)[ \t]*;/$1 . "use " . $2 . " " . $3 . ";"/ge;
     # use_ok("X", LIST) loads X and imports from it
     $s =~ s/(?<=[\n;{])([ \t]*)((?:main)?(?:::)?use_ok[ \t]*\(?[ \t]*(['"]|(?=[A-Z]\w*(?:::\w+)+))([\w:]+)\3[ \t]*(?:(?:,|=>)[ \t]*([^;\n]*?))?[ \t]*\)?[ \t]*(?=;|\}|\n|or\b|\|\|))/use_line($1, $2, $4, $5)/ge;
     $s =~ s/(?<=[\n;{])([ \t]*)(require_ok[ \t]*\(?[ \t]*(['"])([\w:]+)\3)/$1 . "use " . $4 . " (); " . $2/ge;

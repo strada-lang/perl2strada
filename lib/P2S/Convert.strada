@@ -26,7 +26,7 @@ my %HAVE = map { $_ => 1 } qw(Algorithm::Diff Archive::Tar Archive::Zip Benchmar
     Unicode::Normalize Unicode::Collate URI URI::Escape YAML);
 # modules whose functions are mapped one by one
 my %MAPPED = map { $_ => 1 } qw(Test POSIX Scalar::Util List::Util Time::HiRes Test::More Test::Simple builtin JSON JSON::PP JSON::XS Cpanel::JSON::XS JSON::MaybeXS);
-my %PRAGMA = map { $_ => 1 } qw(strict warnings warnings::register utf8 feature vars bytes less sort locale diagnostics experimental subs mro open version lib parent base constant
+my %PRAGMA = map { $_ => 1 } qw(namespace::clean namespace::autoclean strict warnings warnings::register utf8 feature vars bytes less sort locale diagnostics experimental subs mro open version lib parent base constant
     overload integer autodie bignum bigint bigrat re encoding filetest if threads threads::shared English FindBin Exporter Symbol SelectSaver IO::Handle IO::File
     FileHandle Tie::RefHash attributes fields sigtrap vmsish blib charnames UNIVERSAL Config XSLoader DynaLoader B AutoLoader SelfLoader Try::Tiny Carp::Heavy Carp::Clan Clone);
 # what a plain "use Module;" imports
@@ -251,7 +251,7 @@ func word_list($n) {
     return [];
 }
 
-my %ALIAS = ("File::Spec::Unix" => "File::Spec", "Tie::StdHash" => "Tie::Hash", "Tie::StdArray" => "Tie::Array", "Tie::StdScalar" => "Tie::Scalar", "Tie::ExtraHash" => "Tie::Hash");
+my %ALIAS = ("Algorithm::Diff::XS" => "Algorithm::Diff", "File::Spec::Unix" => "File::Spec", "Tie::StdHash" => "Tie::Hash", "Tie::StdArray" => "Tie::Array", "Tie::StdScalar" => "Tie::Scalar", "Tie::ExtraHash" => "Tie::Hash");
 
 func on_use($c, $p, $n) {
     my $m = $n->{"mod"};
@@ -422,11 +422,12 @@ func gen_overload($c, $n) {
     my @k = $e->{"k"} eq "list" ? @{$e->{"kids"}} : ($e);
     my @o;
     my $fns = "";
+    my %asg; my %plain;
     for (my $i = 0; $i + 1 < scalar(@k); $i += 2) {
         my $op = $k[$i]->{"name"} // $k[$i]->{"tok"}->{"body"};
         my $v = $k[$i + 1];
         if ($op eq "fallback") { push(@o, "\"fallback\" => " . ($v->{"k"} eq "call" ? "1" : P2S::Gen::gen($c, $v))); next; }
-        if (index(" + - * / % ** x . \"\" == != < > <= >= <=> eq ne cmp neg ! ~ bool 0+ abs lt gt le ge ", " " . $op . " ") < 0) {
+        if (index(" + - * / % ** x . \"\" == != < > <= >= <=> eq ne cmp neg ! ~ bool 0+ abs lt gt le ge += -= *= /= %= **= x= .= = ", " " . $op . " ") < 0) {
             if ($op eq "<>" || $op =~ /^[&\@%\$]\{\}$/) {
                 # P5::line and overload::Method find these; @$obj is not turned into a call
                 P2S::Gen::p5($c, "op");
@@ -459,7 +460,23 @@ func gen_overload($c, $n) {
             $fns .= "func overload_" . $c->{"ovn"} . " { return " . $c->{"imp"}->{$nm} . "::" . $nm . "(\@_); }\n";
             $nm = "overload_" . $c->{"ovn"};
         }
+        # `+=` and the like: called by the handler of `+`, see below
+        if ($op eq "=" || $op =~ /^(?:\+|-|\*\*?|\/|%|x|\.)=$/) { $asg{$op} = $nm; next; }
+        $plain{$op} = $nm;
         push(@o, ($op eq "\"\"" ? "'\"\"'" : "\"" . $op . "\"") . " => \"" . $nm . "\"");
+    }
+    # Strada has one handler for `+` and `+=`; its third argument is undef for
+    # `+=`, as in Perl. The variable may share its object with another one:
+    # what changes it works on the copy that the handler of `=` makes.
+    foreach my $op (sort(keys(%asg))) {
+        if ($op eq "=") { next; }
+        my $b = substr($op, 0, length($op) - 1);
+        $c->{"ovn"}++;
+        my $w = "overload_" . $c->{"ovn"};
+        my $self = $asg{"="} ? "(\\&" . $c->{"pkg"} . "::" . $asg{"="} . ")->(\$_[0], undef, \"\")" : "\$_[0]";
+        $fns .= "func " . $w . " { " . ($plain{$b} ? "if (defined(\$_[2])) { return (\\&" . $c->{"pkg"} . "::" . $plain{$b} . ")->(\@_); } " : "") . "return (\\&" . $c->{"pkg"} . "::" . $asg{$op} . ")->(" . $self . ", \$_[1], \$_[2]); }\n";
+        if ($plain{$b}) { @o = map { $_ eq "\"" . $b . "\" => \"" . $plain{$b} . "\"" ? "\"" . $b . "\" => \"" . $w . "\"" : $_ } @o; }
+        else { push(@o, "\"" . $b . "\" => \"" . $w . "\""); }
     }
     return $fns . "use overload " . join(", ", @o) . ";";
 }
@@ -477,7 +494,7 @@ func use_text($c, $m, $line) {
     if ($ALIAS{$m}) { $m = $ALIAS{$m}; if ($c->{"useseen"}->{$m}) { return ""; } $c->{"useseen"}->{$m} = 1; }
     if (!$HAVE{$m}) {
         my $i = module_info($c, $m);
-        if ($i) { $c->{"mods"}->{$m} = $i->{"path"}; if ($i->{"import"}) { P2S::Analyze::warn_at($c, $line, $m . " has an import() of its own: Strada passes it the using package first"); } }
+        if ($i) { $c->{"mods"}->{$m} = $i->{"path"}; }
         elsif ($m eq "Math::BigInt" || $m eq "Math::BigFloat") { $c->{"mods"}->{$m} = ""; P2S::Analyze::warn_at($c, $line, "Strada's " . $m . " has functions, not objects: calls need rewriting"); }
         else { $c->{"mods"}->{$m} = ""; P2S::Analyze::warn_at($c, $line, "Strada has no module " . $m . ", and " . $m . ".pm was not found"); }
     }
@@ -513,6 +530,9 @@ func gen_use($c, $n) {
         if ($l) { my @k = $l->{"k"} eq "list" ? @{$l->{"kids"}} : ($l->{"k"} eq "paren" && $l->{"e"} ? ($l->{"e"}->{"k"} eq "list" ? @{$l->{"e"}->{"kids"}} : ()) : ()); if (scalar(@k) >= 2 && ($k[0]->{"name"} // $k[0]->{"tok"}->{"body"} // "") eq "tests") { $c->{"plan"} = P2S::Gen::gen($c, $k[1]); } }
         if ($c->{"useseen"}->{"Test"}) { return ""; }
         $c->{"useseen"}->{"Test"} = 1;
+        # the plan comes before what a BEGIN block prints
+        my $pl = "" . ($c->{"plan"} // "");
+        if ($pl =~ /^[\d\s+*()-]+$/ && $c->{"p"}->{"src"} =~ /\bBEGIN\s*\{/) { $c->{"plan"} = undef; return "use Test; BEGIN { Test::plan(" . $pl . "); }"; }
         return "use Test;";
     }
     if ($PRAGMA{$m} || $MAPPED{$m}) { return ""; }

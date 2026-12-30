@@ -11,7 +11,7 @@ my %TWIN = ("Text::CSV_XS" => "Text::CSV_PP", "Package::Stash::XS" => "Package::
     "Type::Tiny::XS" => "Type::Tiny", "Ref::Util::XS" => "Ref::Util", "Hash::MoreUtils::XS" => "Hash::MoreUtils", "List::MoreUtils::XS" => "List::MoreUtils::PP", "List::SomeUtils::XS" => "List::SomeUtils::PP",
     "Digest::MurmurHash" => "Digest::MurmurHash3::PurePerl", "Crypt::Rijndael" => "Crypt::Rijndael_PP", "PadWalker" => "", "Class::XSAccessor" => "Class::Accessor::Fast");
 # modules Strada has under another name
-my %OTHER = ("YAML::XS" => "YAML", "YAML::Tiny" => "YAML", "YAML::PP" => "YAML", "YAML::Syck" => "YAML", "XML::LibXML" => "XML", "XML::Parser" => "XML", "XML::Simple" => "XML", "HTML::Parser" => "HTML", "HTML::TreeBuilder" => "HTML",
+my %OTHER = ("List::SomeUtils" => "List::MoreUtils", "List::AllUtils" => "List::MoreUtils and List::Util", "YAML::XS" => "YAML", "YAML::Tiny" => "YAML", "YAML::PP" => "YAML", "YAML::Syck" => "YAML", "XML::LibXML" => "XML", "XML::Parser" => "XML", "XML::Simple" => "XML", "HTML::Parser" => "HTML", "HTML::TreeBuilder" => "HTML",
     "DBD::SQLite" => "DBI", "DBD::mysql" => "DBI", "DBD::Pg" => "DBI", "Net::SSLeay" => "IO::Socket::SSL", "Compress::Zlib" => "compress", "IO::Compress::Gzip" => "compress", "LWP::UserAgent" => "HTTP::Tiny or LWP",
     "Redis" => "Redis", "Text::Template" => "Forma or Template", "TOML::Tiny" => "TOML", "Spreadsheet::XLSX" => "XLSX", "Excel::Writer::XLSX" => "XLSX", "PDF::API2" => "PDF", "Crypt::JWT" => "JWT");
 
