@@ -22,6 +22,9 @@ func prepare($s) {
     $s =~ s/(?<=[\n;{])([ \t]*)(?:local[ \t]+%\^H|\$\^H[ \t]*[|&]?=)[^;\n]*;/$1/g;
     # eval <<'END' unless defined &NAME;  the text is the code
     $s =~ s/^eval[ \t]*<<'(\w+)'[ \t]*unless[ \t]+defined[ \t]*\(?[ \t]*&\w+[ \t]*\)?[ \t]*;[^\n]*\n(.*?\n)\1\n/"\n" . $2 . "\n"/gmse;
+    # Class::->method, and a comma behind the last thing of a statement
+    $s =~ s/(?<![\w:\$\@%&*'"])([A-Z]\w*(?:::\w+)*)::(?=[ \t]*->[ \t]*[\w\$])/$1/g;
+    $s =~ s/(=~[ \t]*m,(?:[^,\\\n]|\\.)*,[a-z]*),(?=[ \t]*;)/$1/g;
     # documentation may start with any word in Perl
     $s =~ s/^=(?!(?:pod|head\d|over|item|back|begin|end|for|encoding|cut)\b)(?=[A-Za-z]\w*[ \t]*\n)/=pod /gm;
     # modules that are List::MoreUtils (and List::Util) under another name

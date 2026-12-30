@@ -5,6 +5,7 @@ package C2S::Tests;
 use C2S::Dist;
 use P2S::Convert;
 use Parallel::Fork;
+use C2S::Link;
 
 func sq($s) { $s = "" . $s; $s =~ s/'/'\\''/g; return "'" . $s . "'"; }
 
@@ -38,7 +39,7 @@ func verdict($run, $ref) {
     my $t = tap($run->[1]);
     if ($rc == 124 || $rc == 137) { return ["TIMEOUT", ""]; }
     if ($t->{"ok"} + $t->{"bad"} == 0 && $rc != 0) {
-        my @l = grep { $_ =~ /\S/ } split(/\n/, $run->[1]);
+        my @l = grep { $_ =~ /\S/ && $_ !~ /^(?:1\.\.\d|#)/ } split(/\n/, $run->[1]);
         my @e = grep { $_ =~ /rror|cannot|not / } @l;
         return ["ERROR", $e[0] // $l[0] // "exit status " . $rc];
     }
@@ -78,7 +79,7 @@ func one($job) {
     catch ($e) { $r->{"vm"} = "PARSE"; $r->{"compiled"} = "PARSE"; $r->{"detail"} = "" . $e; chomp($r->{"detail"}); return $r; }
     my $s = $to . "/" . $rel;
     C2S::Dist::make_dir(core::dirname($s));
-    core::spew($s, $x->{"text"});
+    core::spew($s, C2S::Link::fix($o->{"link"}, $x->{"text"}, $o->{"libdirs"}, {}));
     my $L = join("", map { " -L " . sq($_) } @{$o->{"libdirs"}});
     # (in the original's directory: tests read files beside them)
     my $v = verdict(run_in($d->{"dir"}, $o->{"home"}, sq($o->{"interp"}) . $L . " " . sq($s)), $ref);
@@ -118,6 +119,9 @@ func run_all($opt) {
     my @t = grep { $_ =~ /^t\/.*\.t$/ && $_ !~ /(?:^|\/)(?:pod|00-report|release-|author-|kwalitee|critic|manifest)/i } @{$opt->{"dist"}->{"files"}};
     if (!scalar(@t)) { @t = grep { $_ =~ /^test\.pl$/ } @{$opt->{"dist"}->{"files"}}; }
     helper_modules($opt);
+    my $tl = $opt->{"to"} . "/t/lib";
+    C2S::Link::dirs($opt->{"link"}, [$tl]);
+    if (-d $tl) { foreach my $f (C2S::Dist::files($tl)) { if ($f =~ /\.strada$/) { core::spew($tl . "/" . $f, C2S::Link::fix($opt->{"link"}, core::slurp($tl . "/" . $f), $opt->{"libdirs"}, {})); } } }
     my @jobs = map { { file => $_, opt => $opt } } @t;
     if (!scalar(@jobs)) { return []; }
     return [Parallel::Fork::map(func ($j) { return one($j); }, \@jobs, $opt->{"jobs"})];

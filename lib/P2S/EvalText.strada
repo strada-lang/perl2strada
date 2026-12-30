@@ -220,6 +220,9 @@ func body($t, $ex) {
     if ($plain && $pkg eq "") { return "eval {" . $t . "\n}"; }
     if ($pkg ne "" && $t =~ /^\s*(?:1;?)?\s*$/) { return undef; }
 
+    # +sub $attributes { ... }: a function without a name
+    $t =~ s/(\+\s*sub)\s+\x01\d+\x02\s*(?=\{)/$1 . " "/ge;
+
     # sub NAME { ... }
     my $q = $pkg ne "" ? text_of($pkg) . "::" : "";
     if ($t =~ /\bsub\s+[\w:\x01\x02]+/) {

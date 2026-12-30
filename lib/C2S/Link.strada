@@ -1,0 +1,130 @@
+# C2S::Link - calls of functions that nobody has.
+#
+# Perl finds out when the call runs; Strada compiles nothing of a program that
+# has one. After the conversion every Pkg::name(...) and \&Pkg::name is looked
+# up in the converted modules and in Strada's library, and one that is not
+# there becomes P5::undefined("Pkg::name", ...), which throws Perl's message.
+
+package C2S::Link;
+
+use Strada::Source;
+use C2S::Dist;
+
+# namespaces of the language itself
+my %OWN = map { $_ => 1 } qw(core sys math async c thread usb ssl str sb SUPER UNIVERSAL P5);
+my %UTF8 = map { $_ => 1 } qw(is_utf8 valid upgrade downgrade encode decode unicode_to_native nfc nfd nfkc nfkd normalize);
+my %RE = map { $_ => 1 } qw(match replace replace_all capture captures named_captures);
+
+func new($strada) {
+    # $strada: the compiler, whose library is looked through as well
+    my $p = $strada;
+    if ($p !~ /\//) { foreach my $d (split(/:/, core::getenv("PATH") // "")) { if (-f $d . "/" . $strada) { $p = $d . "/" . $strada; last; } } }
+    $p = core::dirname(core::realpath($p) // $p);
+    my @l = grep { -f $_ . "/P5.strada" } ($p . "/lib", core::dirname($p) . "/lib/strada/lib");
+    return { lib => $l[0] // "", files => {}, pk => {}, mods => {} };
+}
+
+# the functions of each package in a text
+func add($x, $text, $pk) {
+    my $p = "main";
+    foreach my $l (split(/\n/, $text)) {
+        if ($l =~ /^\s*package\s+([\w:]+)/) { $p = $1; $pk->{$p} //= {}; }
+        if (index($l, "func ") >= 0 || index($l, "fn ") >= 0) { while ($l =~ /\b(?:func|fn)\s+([\w:]+)/g) { my $n = $1; $n =~ s/^.*:://; $pk->{$p}->{$n} = 1; } }
+        if ($l =~ /^\s*(?:const|has)\b.*?[\$\s](\w+)\s*(?:=|;|\()/) { $pk->{$p}->{$1} = 1; }
+        if ($l =~ /^\s*enum\b/) { $pk->{$p}->{"*"} = 1; }
+    }
+}
+
+# a file's functions, read once
+func file($x, $f) {
+    if ($x->{"files"}->{$f}++) { return; }
+    add($x, core::slurp($f) // "", $x->{"pk"});
+}
+
+func strada_file($x, $m) {
+    my $r = $m;
+    $r =~ s/::/\//g;
+    my $f = $x->{"lib"} . "/" . $r . ".strada";
+    return $x->{"lib"} ne "" && -f $f ? $f : "";
+}
+
+# every module below the directories
+func dirs($x, $l) { foreach my $d (@{$l}) { if (-d $d) { foreach my $f (C2S::Dist::files($d)) { if ($f =~ /\.strada$/) { file($x, $d . "/" . $f); } } } } }
+
+func has_function($x, $here, $p, $n) {
+    if ($OWN{$p} || $p eq "re" && $RE{$n} || $p eq "utf8" && $UTF8{$n}) { return 1; }
+    my $h = $here->{$p} // {};
+    if ($h->{$n} || $h->{"*"}) { return 1; }
+    if (!$x->{"pk"}->{$p}) {
+        my $f = strada_file($x, $p);
+        if ($f ne "") {
+            file($x, $f);
+            # the package has another name than the file
+            if (!$x->{"pk"}->{$p}) { return 1; }
+        }
+    }
+    my $k = $x->{"pk"}->{$p};
+    if (!$k) { return $p eq "main" ? 1 : 0; }
+    return $k->{$n} || $k->{"*"} || $n eq "new" ? 1 : 0;
+}
+
+func has_module($x, $m, $libs) {
+    my $r = $m;
+    $r =~ s/::/\//g;
+    foreach my $d (@{$libs}) { if (-f $d . "/" . $r . ".strada") { return 1; } }
+    return strada_file($x, $m) ne "" ? 1 : 0;
+}
+
+# TEXT with the calls replaced; $gone gets their names, "use X" for a module
+func fix($x, $text, $libs, $gone) {
+    if ($x->{"lib"} eq "") { return $text; }
+    my %here;
+    add($x, $text, \%here);
+    # modules
+    my $n = 0;
+    my @out;
+    foreach my $l (split(/\n/, $text, -1)) {
+        if ($l =~ /^\s*use\s+([A-Z][\w:]*)\s*(?:\(.*\)|qw\W.*)?\s*;\s*(?:#.*)?$/ && !has_module($x, $1, $libs)) {
+            my $m = $1;
+            $gone->{"use " . $m} = 1;
+            $l =~ s/^(\s*)/$1 . "# not there: "/e;
+        }
+        push(@out, $l);
+    }
+    $text = join("\n", @out);
+    if ($text !~ /\w::\w/) { return $text; }
+    my @t = Strada::Source::scan($text);
+    my $z = scalar(@t);
+    for (my $i = 0; $i < $z; $i++) {
+        if ($t[$i]->[0] ne "word" || $i + 2 >= $z || $t[$i + 1]->[1] ne "::") { next; }
+        my $a = $i;
+        my $name = $t[$i]->[1];
+        while ($i + 2 < $z && $t[$i + 1]->[1] eq "::" && $t[$i + 2]->[0] eq "word") { $i += 2; $name .= "::" . $t[$i]->[1]; }
+        if ($name !~ /^(.+)::(\w+)$/) { next; }
+        my ($p, $f) = ($1, $2);
+        my $b = $a - 1;
+        while ($b >= 0 && $t[$b]->[0] =~ /^(?:ws|nl|comment)$/) { $b--; }
+        my $before = $b >= 0 ? $t[$b]->[1] : "";
+        my $e = $i + 1;
+        while ($e < $z && $t[$e]->[0] eq "ws") { $e++; }
+        my $call = $e < $z && $t[$e]->[1] eq "(" ? 1 : 0;
+        my $ref = $before eq "&" && $b > 0 && $t[$b - 1]->[1] eq "\\" ? 1 : 0;
+        if ($before eq "->" || $before =~ /^(?:func|fn|package|use|extends|with|import)$/ || !$call && !$ref) { next; }
+        if (has_function($x, \%here, $p, $f)) { next; }
+        $gone->{$name} = 1;
+        $n++;
+        if ($ref) {
+            for (my $j = $b - 1; $j <= $i; $j++) { $t[$j]->[1] = ""; }
+            $t[$a]->[1] = "(func { return P5::undefined(\"" . $name . "\", \@_); })";
+            next;
+        }
+        for (my $j = $a; $j <= $e; $j++) { $t[$j]->[1] = ""; }
+        my $q = $e + 1;
+        while ($q < $z && $t[$q]->[0] =~ /^(?:ws|nl)$/) { $q++; }
+        $t[$a]->[1] = "P5::undefined(\"" . $name . "\"" . ($q < $z && $t[$q]->[1] eq ")" ? "" : ", ");
+    }
+    if (!$n) { return $text; }
+    $text = join("", map { $_->[1] } @t);
+    if ($text !~ /^\s*use P5;/m) { if ($text =~ /^\s*package\s+[\w:]+;/m) { $text =~ s/^(\s*package\s+[\w:]+;)/$1 . "\nuse P5;"/me; } else { $text = "use P5;\n" . $text; } }
+    return $text;
+}

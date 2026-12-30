@@ -5,6 +5,7 @@ use lib "lib";
 use C2S::Dist;
 use C2S::Build;
 use C2S::Tests;
+use C2S::Link;
 use P2S::Convert;
 use Parallel::Fork;
 
@@ -130,6 +131,17 @@ func build($w) {
     C2S::Build::write_meta($d, $to, \%pd);
     my @libs = ($to . "/lib", map { $done{$_}->{"to"} . "/lib" } @dep);
     $w->{"libs"} = \@libs;
+    # calls of functions nobody has
+    my $link = C2S::Link::new($opt{"strada"});
+    C2S::Link::dirs($link, \@libs);
+    my %gone;
+    foreach my $f (C2S::Dist::files($to . "/lib")) {
+        if ($f !~ /\.strada$/) { next; }
+        my $old = core::slurp($to . "/lib/" . $f);
+        my $new = C2S::Link::fix($link, $old, \@libs, \%gone);
+        if ($new ne $old) { core::spew($to . "/lib/" . $f, $new); }
+    }
+    $w->{"gone"} = \%gone;
     # does each module compile?
     my @m = grep { !$r->{"failed"}->{$_} } map { $_->{"name"} } @{$d->{"modules"}};
     my $home = $opt{"home"};
@@ -150,7 +162,7 @@ func build($w) {
     my $bad = scalar(keys(%{$w->{"check"}})) + scalar(keys(%{$r->{"failed"}}));
     say("   modules: " . (scalar(@{$d->{"modules"}}) - $bad) . " of " . scalar(@{$d->{"modules"}}) . " compile");
     if ($opt{"tests"} && ($w->{"top"} || $opt{"deptests"})) {
-        $w->{"tests"} = C2S::Tests::run_all({ dist => $d, to => $to, home => $home, perl => $opt{"perl"}, interp => $opt{"interp"}, strada => $opt{"vmonly"} ? "" : $opt{"strada"},
+        $w->{"tests"} = C2S::Tests::run_all({ dist => $d, link => $link, to => $to, home => $home, perl => $opt{"perl"}, interp => $opt{"interp"}, strada => $opt{"vmonly"} ? "" : $opt{"strada"},
             perldirs => [@src, @{$w->{"perldirs"} // []}], srcdirs => [lib_of($d), $d->{"dir"} . "/t/lib", $d->{"dir"} . "/t", $d->{"dir"}, @src], libdirs => [@libs, $to . "/t/lib"], jobs => $opt{"jobs"} });
         my $p = scalar(grep { $_->{"perl"} eq "PASS" } @{$w->{"tests"}});
         my $g = scalar(grep { good($_) } @{$w->{"tests"}});
@@ -185,6 +197,10 @@ func report($w) {
     if (scalar(keys(%{$w->{"missing"}}))) {
         $t .= "\n## Modules it needs that are not there\n\n";
         foreach my $m (sort(keys(%{$w->{"missing"}}))) { $t .= "- `" . $m . "`: " . $w->{"missing"}->{$m} . "\n"; }
+    }
+    my @gone = sort(keys(%{$w->{"gone"} // {}}));
+    if (scalar(@gone)) {
+        $t .= "\n## Functions and modules that nothing here has\n\nA call throws \"Undefined subroutine\" when it runs, as in Perl.\n\n" . join("", map { "- `" . $_ . "`\n" } @gone);
     }
     if (scalar(keys(%{$r->{"stubs"}}))) {
         $t .= "\n## Functions written in C\n\nThey throw an error when they are called.\n\n";

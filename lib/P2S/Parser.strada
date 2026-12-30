@@ -599,7 +599,10 @@ func parse_statement($p) {
                 $n->{"body"} = $b;
                 return $n;
             }
-            if ($w eq "try" && substr($nc, 0, 1) eq "{") { return parse_try($p); }
+            if ($w eq "try" && substr($nc, 0, 1) eq "{") {
+                my $brace = index($p->{"src"}, "{", $t->{"p0"});
+                if ($p->{"src"} !~ /^\s*use\s+Try::Tiny\b/m || !try_returns($p->{"src"}, $brace)) { return parse_try($p); }
+            }
         }
     }
     my $e = parse_expr($p, 0);
@@ -623,6 +626,47 @@ func parse_continue($p) {
     my $t = peek($p, 1);
     if ($t->{"k"} eq "w" && $t->{"t"} eq "continue") { take($p, 1); my $b = parse_block($p); $b->{"cont"} = 1; return $b; }
     return undef;
+}
+
+# try {...} catch {...} finally {...} of Try::Tiny as a value
+func parse_try_value($p) {
+    my $a = here($p);
+    take($p, 1);
+    my @kids;
+    my $n = {};
+    my $w = "body";
+    while (1) {
+        my $ba = here($p);
+        my $b = parse_block($p);
+        my $f = node($p, "anons", $ba, [$b]);
+        $f->{"body"} = $b;
+        $n->{$w} = $f;
+        push(@kids, $f);
+        my $t = peek($p, 1);
+        if ($t->{"k"} ne "w" || ($t->{"t"} ne "catch" && $t->{"t"} ne "finally") || next_char_after_word($p, $t) !~ /^\{/) { last; }
+        $w = $t->{"t"};
+        take($p, 1);
+    }
+    my $r = node($p, "tryx", $a, \@kids);
+    foreach my $k (keys(%{$n})) { $r->{$k} = $n->{$k}; }
+    return $r;
+}
+
+# has the try statement whose first "{" is at $i a return, or something behind
+# it that makes it a value?  Looked at as text, before it is parsed.
+func try_returns($s, $i) {
+    my $from = $i;
+    while (1) {
+        my $e = P2S::Interp::close_at($s, $i);
+        if ($e < 0) { return 0; }
+        if (substr($s, $e, 200) !~ /^(\s*(?:catch|finally)\s*)\{/) {
+            my $t = P2S::Source::code_only(substr($s, $from, $e - $from));
+            if (substr($s, $e, 20) =~ /^\s*(?:or\b|and\b|\|\||\/\/|&&|if\b|unless\b)/) { return 1; }
+            # (next and last leave the loop around it, which a function cannot)
+            return $t =~ /\breturn\b/ && $t !~ /\b(?:next|last|redo)\b/ ? 1 : 0;
+        }
+        $i = $e + length($1);
+    }
 }
 
 func parse_try($p) {
@@ -1285,6 +1329,7 @@ func parse_word($p, $a, $t) {
     if ($nc eq "=>") { take($p, 1); return bare($p, $a, $w); }
     if ($w eq "my" || $w eq "our" || $w eq "local" || $w eq "state") { return parse_decl($p, $a, $w); }
     if ($w eq "sub") { return parse_sub($p, 0); }
+    if ($w eq "try" && substr($nc, 0, 1) eq "{" && $p->{"src"} =~ /^\s*use\s+Try::Tiny\b/m) { return parse_try_value($p); }
     if ($w eq "do") {
         take($p, 1);
         if (is_op($p, "{")) { my $b = parse_block($p); my $n = node($p, "dob", $a, [$b]); $n->{"body"} = $b; return $n; }

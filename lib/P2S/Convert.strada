@@ -637,6 +637,8 @@ func do_file($c, $o, $kids) {
         }
         if ($k eq "package") {
             flush_exec($c, $o);
+            # (in "{ package X; ..." the line end stands before the brace)
+            if ($w !~ /\n/ && scalar(@{$o->{"items"}})) { $w = "\n" . $w; }
             if ($st->{"body"}) {
                 my $save = $c->{"pkg"};
                 if ($st->{"name"} ne "") {
