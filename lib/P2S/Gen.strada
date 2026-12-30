@@ -263,6 +263,56 @@ func pos_match($c, $m, $l) {
     return p5($c, "match_g") . "(\\" . ($l ? gen($c, $l) : "\$_") . ", qr" . $o . $b . $cl . $f . ", " . $at . ", " . $keep . ", " . $loose . ")";
 }
 
+# Perl dies when a pattern with variables in it is not valid; a match in Strada
+# is then just false, but qr// throws. So such a pattern is written as qr//.
+# Not needed for \Q$x\E and for a variable that only ever gets a qr// or
+# quotemeta value.
+func only_valid($c, $name) {
+    my $k = $c->{"validrx"}->{$name};
+    if (defined($k)) { return $k; }
+    my $src = P2S::Source::code_only($c->{"p"}->{"src"});
+    my $good = 0;
+    my $bad = 0;
+    while ($src =~ /[\$\@%]$name\b(?:\s*[\[\{][^\]\}]*[\]\}])?\s*(?:[.|&x\/]{0,2}=(?![=~])\s*(\w*)|[,)]|\s*\()/g) {
+        if (defined($1) && ($1 eq "qr" || $1 eq "quotemeta")) { $good++; } else { $bad++; }
+    }
+    $k = $good && !$bad ? 1 : 0;
+    $c->{"validrx"}->{$name} = $k;
+    return $k;
+}
+
+func may_be_invalid($c, $b) {
+    $b =~ s/\\Q.*?(?:\\E|$)//gs;
+    $b =~ s/\\.//gs;
+    while ($b =~ /\$\{?([A-Za-z_]\w*)/g) { if (!only_valid($c, $1)) { return 1; } }
+    return 0;
+}
+
+# the pattern of a match or substitution as qr//, or "" when no check is needed
+func checked_qr($c, $n) {
+    my $t = $n->{"tok"};
+    my $b = re_text($c, $n->{"parts"});
+    if (!may_be_invalid($c, $b)) { return ""; }
+    my $f = $t->{"flags"};
+    $f =~ s/[^imsxn]//g;
+    my $o = $t->{"open"};
+    my $cl = $t->{"close"};
+    if ($o eq "" || index("/{([<!|#~^", $o) < 0) { $o = "{"; $cl = "}"; }
+    return "qr" . $o . $b . $cl . $f;
+}
+
+func match_text($c, $l, $op, $r) {
+    # L =~ R
+    my $q = checked_qr($c, $r);
+    if ($r->{"k"} eq "subst") {
+        my $t = $l . $op . gen_subst($c, $r);
+        return $q eq "" ? $t : "(" . $q . " && " . $t . ")";
+    }
+    if ($q eq "") { return $l . $op . gen_match($c, $r); }
+    if ($r->{"tok"}->{"flags"} =~ /g/) { return p5($c, "rx") . "(" . $l . ", " . $q . ")" . $op . gen_match($c, $r); }
+    return $l . $op . $q;
+}
+
 func gen_match($c, $n) {
     my $t = $n->{"tok"};
     my $f = flags_ok($c, $n, $t->{"flags"});
@@ -373,9 +423,15 @@ func gen0($c, $n) {
         my $pm = with_pre($c, func () { return pos_match($c, $n, undef); });
         if ($pm ne "") { return $pm; }
     }
-    if ($k eq "match" && !$n->{"splitarg"} && $n->{"want"} ne "b" && $n->{"want"} ne "v") { return with_pre($c, func () { return "\$_ =~ " . gen_match($c, $n); }); }
+    if ($k eq "match" && !$n->{"splitarg"} && $n->{"want"} ne "b" && $n->{"want"} ne "v") { return with_pre($c, func () { return match_text($c, "\$_", " =~ ", $n); }); }
+    if ($k eq "match" && !$n->{"splitarg"}) {
+        return with_pre($c, func () {
+            my $q = checked_qr($c, $n);
+            return $q eq "" ? gen_match($c, $n) : match_text($c, "\$_", " =~ ", $n);
+        });
+    }
     if ($k eq "match" || $k eq "qr") { return with_pre($c, func () { return gen_match($c, $n); }); }
-    if ($k eq "subst") { return with_pre($c, func () { return "\$_ =~ " . gen_subst($c, $n); }); }
+    if ($k eq "subst") { return with_pre($c, func () { return match_text($c, "\$_", " =~ ", $n); }); }
     if ($k eq "tr") { return gen_tr($c, $n); }
     if ($k eq "qx") {
         my $q = quote_dq($c, $n);
@@ -913,10 +969,12 @@ func gen_bin($c, $n) {
                 $r->{"want2"} = $n->{"want"};
                 my $pm = pos_match($c, $r, $l);
                 if ($pm ne "") { return ($o eq "!~" ? "!" : "") . $pm; }
-                my $rt = $r->{"k"} eq "match" ? gen_match($c, $r) : gen_subst($c, $r);
-                if ($o eq "!~" && $r->{"k"} eq "subst") { return "!(" . gen($c, $l) . " =~ " . $rt . ")"; }
-                return gen($c, $l) . ws_text(toks($c)->[$l->{"b"} + 1]) . $o . " " . $rt;
+                if ($o eq "!~" && $r->{"k"} eq "subst") { return "!(" . match_text($c, gen($c, $l), " =~ ", $r) . ")"; }
+                return match_text($c, gen($c, $l), ws_text(toks($c)->[$l->{"b"} + 1]) . $o . " ", $r);
             });
+        }
+        if ($r->{"k"} eq "var" && ($r->{"sig"} // "") eq "\$" && !only_valid($c, $r->{"name"}) || $r->{"k"} eq "key" || $r->{"k"} eq "idx") {
+            return gen($c, $l) . ws_text(toks($c)->[$l->{"b"} + 1]) . $o . " " . p5($c, "pattern") . "(" . gen($c, $r) . ")";
         }
         return generic($c, $n);
     }
@@ -1788,7 +1846,8 @@ func gen_builtin($c, $n, $f) {
         if ($x && $x->{"k"} eq "match") { $x->{"splitarg"} = 1; }
         if ($na == 0) { return "split(\" \", \$_)"; }
         return with_pre($c, func () {
-            my $p = $x->{"k"} eq "match" ? gen_match($c, $x) : gen($c, $x);
+            my $p = $x->{"k"} eq "match" ? checked_qr($c, $x) || gen_match($c, $x) : gen($c, $x);
+            if ($x->{"k"} eq "var" && !only_valid($c, $x->{"name"}) || $x->{"k"} eq "key" || $x->{"k"} eq "idx") { $p = p5($c, "split_by") . "(" . $p . ")"; }
             if ($na == 1) { return "split(" . $p . ", \$_)"; }
             my $t = "split(" . $p . ", " . rest_text($c, $n->{"args"}, 1) . ")";
             return $t;

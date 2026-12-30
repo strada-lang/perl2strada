@@ -442,6 +442,18 @@ func layers($fh) {
     return $P5::u8fh{"" . (0 + $fh)} ? ("unix", "perlio", "encoding(utf-8-strict)", "utf8") : ("unix", "perlio");
 }
 
+## rx
+# rx(TEXT, qr/PATTERN/) =~ /PATTERN/g: qr// dies when the pattern is not valid
+func rx($s, $re) { return $s; }
+
+## pattern
+# $s =~ $pattern: dies when the pattern is not valid
+func pattern($p) { return ref($p) eq "" ? qr/$p/ : $p; }
+
+## split_by
+# the pattern of split in a variable; " " keeps its special meaning
+func split_by($p) { return ref($p) eq "" && $p ne " " ? qr/$p/ : $p; }
+
 ## u8text
 func u8text($fh, $s) { return defined($s) && $P5::u8fh{"" . (0 + $fh)} && $s =~ /[^\x00-\x7f]/ ? core::pack("U0a*", $s) : $s; }
 
