@@ -143,7 +143,7 @@ func module_info($c, $m) {
                 if ($w eq "EXPORT") { push(@e, @n); } else { push(@k, @n); }
             }
             while ($s =~ /push\s*\(?\s*\@(EXPORT(?:_OK)?)\s*,\s*qw\s*[\(\[\{\/<|]([^\)\]\}\/>|]*)/g) { my $w = $1; my @n = grep { /^\w+$/ } split(" ", $2); if ($w eq "EXPORT") { push(@e, @n); } else { push(@k, @n); } }
-            if ($s =~ /%EXPORT_TAGS\s*=\s*\((.*?)\)\s*;/s) { my $t = $1; while ($t =~ /\[\s*(?:qw\s*[\(\[\{\/<|])?([^\]\)\}\/>|]*)/g) { my $l = $1; $l =~ s/['",]/ /g; push(@k, grep { /^\w+$/ } split(" ", $l)); } }
+            if ($s =~ /%EXPORT_TAGS\s*=\s*\((.*?)\)\s*;/s) { my $t = $1; while ($t =~ /\[\s*(?:qw\s*[\(\[\{\/<|])?([^\]\)\}\/>|]*)/g) { my $l = $1; $l =~ s/['",&]/ /g; push(@k, grep { /^\w+$/ } split(" ", $l)); } }
             push(@e, @{listed_names($s, "@", "EXPORT", {})});
             push(@k, @{listed_names($s, "@", "EXPORT_OK", {})}, @{listed_names($s, "%", "EXPORT_TAGS", {})});
             my %consts;
@@ -371,7 +371,7 @@ func gen_overload($c, $n) {
 }
 
 func extend_text($c, $l) {
-    my @p = grep { $_ ne "Exporter" && $_ ne "-norequire" && $_ ne "" && $_ ne "DynaLoader" && $_ ne "AutoLoader" } @{$l};
+    my @p = grep { $_ ne "Exporter" && $_ ne "-norequire" && $_ ne "" && $_ ne "DynaLoader" && $_ ne "XSLoader" && $_ ne "AutoLoader" } @{$l};
     if (!scalar(@p)) { return ""; }
     push(@{$c->{"parents"}->{$c->{"pkg"}}}, @p);
     my $u = "";

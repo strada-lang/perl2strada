@@ -46,6 +46,26 @@ func toml_str($s) {
 
 func strada_path($to, $m) { my $r = $m; $r =~ s/::/\//g; return $to . "/lib/" . $r . ".strada"; }
 
+#   X->can($_) or *$_ = X::PP->can($_) for (@EXPORT_OK);
+# takes the functions the C part did not bring from the module in Perl next to
+# it: here all of them.
+func pp_twins($src, $d) {
+    if ($src !~ /^\s*[\w:]+->can\(\s*\$_\s*\)\s*or\s+\*\$_\s*=\s*([\w:]+)->can\(\s*\$_\s*\)\s*for\s*\(?\s*\@(\w+)\s*\)?\s*;/m) { return $src; }
+    my ($line, $twin, $list) = ($&, $1, $2);
+    my $rel = $twin;
+    $rel =~ s/::/\//g;
+    my $p = $d->{"dir"} . "/lib/" . $rel . ".pm";
+    if (!(-f $p) || $src !~ /\@$list\s*=\s*qw\s*[\(\{\[\/]([^\)\}\]\/]*)/) { return $src; }
+    my @names = split(" ", $1);
+    my $pp = core::slurp($p);
+    my $new = "";
+    foreach my $n (@names) {
+        if ($pp =~ /^\s*sub\s+$n\b\s*(\([^)]*\))?/m) { $new .= "sub " . $n . " " . ($1 // "") . " { return " . $twin . "::" . $n . "(\@_); } "; }
+    }
+    my $at = index($src, $line);
+    return substr($src, 0, $at) . $new . substr($src, $at + length($line));
+}
+
 # Converts every module of the distribution $d (C2S::Dist::info) into the
 # package directory $to. $dirs: where the sources of its dependencies are.
 # Returns { notes => { MODULE => [...] }, failed => { MODULE => message },
@@ -57,7 +77,7 @@ func modules($d, $to, $dirs) {
     $d->{"diesig"} = scalar(grep { $_ =~ /\.(?:pm|t|pl)$/ && core::slurp($d->{"dir"} . "/" . $_) =~ /__DIE__/ } @{$d->{"files"}}) > 0 ? 1 : 0;
     my @dirs = ($d->{"haslib"} ? $d->{"dir"} . "/lib" : $d->{"dir"}, @{$dirs});
     foreach my $m (@{$d->{"modules"}}) {
-        my $src = core::slurp($m->{"path"});
+        my $src = pp_twins(core::slurp($m->{"path"}), $d);
         my $x;
         try { $x = P2S::Convert::convert($src, $m->{"path"}, { dirs => \@dirs, module => 1, loose => 1, symtab => $d->{"dynamic"}, diesig => $d->{"diesig"} }); }
         catch ($e) {
@@ -68,7 +88,7 @@ func modules($d, $to, $dirs) {
             next;
         }
         my $text = $x->{"text"};
-        my @st = grep { $text !~ /^\s*func $_\b/m } @{$xs->{$m->{"name"}} // []};
+        my @st = grep { $_ ne "" && $text !~ /^\s*func $_\b/m } @{$xs->{$m->{"name"}} // []};
         if (scalar(@st)) {
             $text =~ s/P5::unsupported\("(?:XSLoader|DynaLoader|bootstrap)[^"]*"\)/1/g;
             $text .= "\n# written in C in the original: not converted\n";

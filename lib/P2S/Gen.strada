@@ -2556,6 +2556,21 @@ func gen_expr_stmt($c, $n) {
             return "local " . $v . " = " . $cd . " ? " . ($m->{"word"} eq "if" ? "(" . $val . ") : " . $v : $v . " : (" . $val . ")") . ";";
         }
     }
+    if ($k eq "bin" && $e->{"op"} eq "or" && $e->{"r"}->{"k"} eq "tern" && is_ret($e->{"r"}->{"x"}) && is_ret($e->{"r"}->{"y"}) && !$m && !$n->{"ret"}) {
+        # A or COND ? next : return undef;
+        my $or = $e->{"r"};
+        my $ol = $e->{"l"};
+        my $ot = gen($c, $ol);
+        my $tail = " { if (" . gen($c, $or->{"c"}) . ") { " . gen($c, $or->{"x"}) . "; } else { " . gen($c, $or->{"y"}) . "; } }";
+        if ($ol->{"k"} eq "asg" && $ot =~ /^my (?:\w+ )?(\$\w+) = /) { return $ot . "; unless (" . $1 . ")" . $tail; }
+        return "unless (" . $ot . ")" . $tail;
+    }
+    if (!$m && !$n->{"ret"} && $k eq "asg" && $e->{"op"} eq "=" && $e->{"r"}->{"k"} eq "tern") {
+        # my $x = COND ? shift : return undef;
+        my $tk3 = $e->{"r"}->{"kids"};
+        my $j = is_ret($tk3->[2]) ? 2 : is_ret($tk3->[1]) ? 1 : 0;
+        if ($j) { return ($j == 2 ? "unless" : "if") . " (" . gen($c, $tk3->[0]) . ") { " . gen($c, $tk3->[$j]) . "; } " . gen($c, $e->{"l"}) . " = " . gen($c, $tk3->[3 - $j]) . ";"; }
+    }
     my $jl = $n->{"ret"} ? undef : jump_list($e);
     if ($jl) {
         # A and (X, last);

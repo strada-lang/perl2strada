@@ -13,6 +13,9 @@ func prepare($s) {
     # import X LIST;   require X; X->import(LIST);
     $s =~ s/(?<=\n)([ \t]*)import[ \t]+([A-Z][\w:]*)([ \t]+(?:qw|\(|'|")[^;]*);/$1 . "use " . $2 . $3 . ";"/ge;
     $s =~ s/(?<=\n)([ \t]*)(?:require[ \t]+([A-Z][\w:]*);\s*)\2->import(?:[ \t]*\(([^;]*)\))?;/$1 . "use " . $2 . (($3 \/\/ "") ne "" ? " (" . $3 . ")" : "") . ";"/ge;
+    # BEGIN { *DEBUG = sub () {0} unless defined &DEBUG }
+    $s =~ s/\bBEGIN\s*\{\s*\*(\w+)\s*=\s*sub\s*(?:\(\s*\)\s*)?(\{[^{}]*\})\s*unless\s+defined\s*\(?\s*&\1\s*\)?\s*;?\s*\}/"sub " . $1 . " () " . $2/ge;
+    $s =~ s/\bBEGIN\s*\{\s*(?:unless\s*\(\s*|if\s*\(\s*(?:!|not)\s*)defined\s*\(?\s*&(\w+)\s*\)?\s*\)?\s*\{\s*\*\1\s*=\s*sub\s*(?:\(\s*\)\s*)?(\{[^{}]*\})\s*;?\s*\}\s*\}/"sub " . $1 . " () " . $2/ge;
     # $VERSION = eval $VERSION;
     $s =~ s/(\$VERSION\s*=\s*)eval\s+(\$VERSION\s*;)/$1 . $2/ge;
     # eval sprintf q{... %s ...}, map { perlstring($_) } LIST;  the texts are variables
