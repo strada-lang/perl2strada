@@ -193,7 +193,7 @@ func on_use($c, $p, $n) {
     }
     if ($PRAGMA{$m}) { return; }
     # the distribution's own Text::CSV and not Strada's
-    my $info = $MAPPED{$m} || ($HAVE{$m} && !$c->{"loose"} && !$c->{"libs"}) ? undef : module_info($c, $m);
+    my $info = $MAPPED{$m} || ($HAVE{$m} && !$c->{"own"}) ? undef : module_info($c, $m);
     my $l = word_list($n->{"args"});
     my @names;
     if ($m eq "Scalar::Util" && $l) { foreach my $w (@{$l}) { if ($w =~ /^(?:blessed|reftype|refaddr|looks_like_number|weaken|readonly|isweak|openhandle)$/) { $p->{"protos"}->{$w} = "\$"; } } }
@@ -715,7 +715,7 @@ func convert_once($src, $file, $opt) {
     my $c = {
         p => $p, file => $file, dir => $dir, dirpfx => $dir eq "." ? "" : $dir . "/", module => $module, warnings => [], warned => {}, helpers => {}, fhs => {}, methods => {}, mcalls => {}, calls => {},
         refd => {}, sortsubs => {}, subs => {}, implicit => {}, valused => {}, imp => {}, impvar => {}, consts => {}, classmap => {}, used => {}, useseen => {}, modinfo => {}, mods => {}, adduse => {},
-        pkgs => {}, globsubs => {}, dirs => [@{$opt->{"dirs"} // []}, $dir, $dir . "/lib", "lib", "."], pre => [], rxn => 0, filevars => {}, ours => {}, ourlist => {}, ourseen => {}, subsout => [], extra => [], vars => {}, callform => {}, methsubs => {}, alldecls => []
+        pkgs => {}, own => ($opt->{"loose"} || $opt->{"libs"} ? 1 : 0), globsubs => {}, dirs => [@{$opt->{"dirs"} // []}, $dir, $dir . "/lib", "lib", "."], pre => [], rxn => 0, filevars => {}, ours => {}, ourlist => {}, ourseen => {}, subsout => [], extra => [], vars => {}, callform => {}, methsubs => {}, alldecls => []
     };
     $p->{"on_use"} = func { my ($q, $n) = @_; on_use($c, $q, $n); };
     my $tree = P2S::Parser::parse_file($p);
@@ -746,7 +746,7 @@ func convert_once($src, $file, $opt) {
     if ($src =~ /\bselect\b/) { $c->{"selects"} = 1; }
     if ($src =~ /\$\?/) { $c->{"childvar"} = 1; }
     while ($src =~ /[\$\@%](\w+)/g) { $c->{"vars"}->{$1} = 1; }
-    while ($src =~ /\b([A-Z]\w*)\(\)/g) { $c->{"callform"}->{$1} = 1; }
+    while ($src =~ /\b([A-Z]\w*)[ \t]*\(\s*\)/g) { $c->{"callform"}->{$1} = 1; }
     # names taken at file level
     foreach my $pk (keys(%{$c->{"implicit"}})) { foreach my $v (keys(%{$c->{"implicit"}->{$pk}})) { $c->{"filevars"}->{$v} = 1; } }
     foreach my $d (@{$c->{"alldecls"}}) { if ($d->{"word"} eq "our") { $c->{"filevars"}->{$d->{"sig"} . $d->{"name"}} = 1; } }
