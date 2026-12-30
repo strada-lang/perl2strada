@@ -57,6 +57,9 @@ func one($job) {
     my $d = $o->{"dist"};
     my $to = $o->{"to"};
     my $r = { file => $f, perl => "", vm => "", compiled => "", detail => "", tests => 0 };
+    # 00-compile.t and the like load the original in a perl of their own
+    my $tx = core::slurp($d->{"dir"} . "/" . $f) // "";
+    if ($tx =~ /\$\^X\b/ && $tx =~ /\bopen3\b|\bsystem\b|\bexec\b|\bqx\b|`|\bopen\b/) { $r->{"perl"} = "RUNS PERL"; $r->{"detail"} = "it loads the original in a perl of its own"; return $r; }
     my $p = run_in($d->{"dir"}, $o->{"home"}, sq($o->{"perl"}) . join("", map { " -I" . sq($_) } ("lib", "t/lib", ".", @{$o->{"perldirs"}})) . " " . sq($f));
     my $ref = tap($p->[1]);
     if ($ref->{"skip"} || ($p->[0] == 0 && $ref->{"ok"} == 0)) { $r->{"perl"} = "SKIP"; return $r; }

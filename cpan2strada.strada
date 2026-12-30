@@ -188,7 +188,7 @@ func report($w) {
             foreach my $x (@b) { my $q = substr($x->{"detail"} // "", 0, 200); $q =~ s/\|/\\|/g; $t .= "| " . $x->{"file"} . " | " . $x->{"vm"} . " | " . $x->{"compiled"} . " | " . $q . " |\n"; }
         }
         my @p = grep { $_->{"perl"} ne "PASS" } @{$w->{"tests"}};
-        if (scalar(@p)) { $t .= "\n## Tests that were not compared\n\nPerl skips them or fails here, often because a module for tests is missing.\n\n"; foreach my $x (@p) { $t .= "- " . $x->{"file"} . ": " . $x->{"perl"} . ($x->{"detail"} ne "" ? ", " . substr($x->{"detail"}, 0, 160) : "") . "\n"; } }
+        if (scalar(@p)) { $t .= "\n## Tests that were not compared\n\nPerl skips them or fails here, often because a module for tests is missing. A test that starts perl itself says nothing about the converted module.\n\n"; foreach my $x (@p) { $t .= "- " . $x->{"file"} . ": " . $x->{"perl"} . ($x->{"detail"} ne "" ? ", " . substr($x->{"detail"}, 0, 160) : "") . "\n"; } }
     }
     if (scalar(keys(%{$r->{"notes"}}))) {
         $t .= "\n## Places to look at\n\nLines are those of the Perl files.\n";

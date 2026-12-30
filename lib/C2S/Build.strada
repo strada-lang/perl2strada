@@ -72,6 +72,12 @@ func pp_twins($src, $d) {
 #           stubs => { PACKAGE => [names] }, missing => {...} }
 func modules($d, $to, $dirs) {
     my $r = { notes => {}, failed => {}, stubs => {}, missing => {}, count => 0 };
+    # files that modules read from beside themselves (MIME/types.db)
+    foreach my $f (@{$d->{"files"}}) {
+        if ($f !~ /^lib\// || $f =~ /\.(?:pm|pod|pl|PL|xs|c|h|o|so|a|t|bak|orig|strada|sa|sm)$|~$|(?:^|\/)\./) { next; }
+        C2S::Dist::make_dir(core::dirname($to . "/" . $f));
+        core::spew($to . "/" . $f, core::slurp($d->{"dir"} . "/" . $f));
+    }
     my $xs = C2S::Dist::xs_functions($d);
     foreach my $f (@{$d->{"files"}}) { if ($f =~ /^(?:lib|t)\/.*\.(?:pm|t)$|^\w+\.pm$/ && P2S::Source::is_dynamic(core::slurp($d->{"dir"} . "/" . $f))) { $d->{"dynamic"} = 1; } }
     $d->{"diesig"} = scalar(grep { $_ =~ /\.(?:pm|t|pl)$/ && core::slurp($d->{"dir"} . "/" . $_) =~ /__DIE__/ } @{$d->{"files"}}) > 0 ? 1 : 0;

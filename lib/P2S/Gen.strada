@@ -1123,6 +1123,7 @@ func gen_un($c, $n) {
     if ($o eq "\\") {
         if (($e->{"k"} eq "var" || $e->{"k"} eq "cast") && $e->{"sig"} eq "*") { return gen($c, $e); }
         if ($e->{"k"} eq "asg") { return "\\(" . gen($c, $e) . ")"; }
+        if ($e->{"k"} eq "call" && ($e->{"name"} eq "shift" || $e->{"name"} eq "pop") && !$e->{"args"} && $c->{"insub"}) { warn_at($c, $n, "\\ " . $e->{"name"} . " refers to a copy of the argument, not to the caller's variable"); }
         if ($e->{"k"} eq "my" && $e->{"e"} && $e->{"e"}->{"k"} eq "paren" && $e->{"e"}->{"e"}) {
             # \my ($a, $b): a reference to each
             my $in = $e->{"e"}->{"e"};
