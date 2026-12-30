@@ -1,0 +1,337 @@
+# P2S::EvalText - eval of a string whose text the converter can see.
+#
+# The text (quotes, q, qq, a here-document, pieces joined with `.`) becomes an
+# eval block. A variable inside the text becomes, by where it stands:
+#
+#     sub $name { ... }        a sub stored under that name
+#     require $class;          the module is loaded when the program runs
+#     $class->new, $o->$name   the class, the object, the method's name
+#     'text $x', "text $x"     text
+#     \$got $op \$expect       P5::binop: the operator is looked up
+#     \$got $test              P5::op_text: "> 5", an operator and a value
+#     { $x }, ($x), $x;        P5::eval_text: a number, a quoted text, a list;
+#                              when it turns out to be code, it throws
+#
+# Each variable is read once, when the eval runs, as Perl does. Whatever does
+# not fit is left as it was (and then throws when it is reached).
+
+package P2S::EvalText;
+
+use P2S::Parser;
+
+# \x01N\x02 stands for the filled in piece N
+my $PH = "\x01\\d+\x02";
+
+func convert($s) {
+    if ($s !~ /\beval\b/) { return $s; }
+    my $out = ""; my $i = 0; my $n = length($s);
+    while ($i < $n) {
+        my $j = index($s, "eval", $i);
+        if ($j < 0) { last; }
+        my $b = $j > 0 ? substr($s, $j - 1, 1) : ";";
+        my $a = substr($s, $j + 4, 1);
+        if ($b =~ /[\w\$\@%&>:'"{-]/ && !($b eq "{" && substr($s, $j + 4, 3) =~ /^\s*[^\s}]/) || $a !~ /[\s("'<qs]/ || in_comment($s, $j)) {
+            $out .= substr($s, $i, $j + 4 - $i); $i = $j + 4; next;
+        }
+        my $r = one($s, $j);
+        if (!$r) { $out .= substr($s, $i, $j + 4 - $i); $i = $j + 4; next; }
+        $out .= substr($s, $i, $j - $i) . $r->{"code"};
+        if ($r->{"cut"}) {
+            # the body of a here-document: the rest of its line stays
+            my ($p, $e) = @{$r->{"cut"}};
+            $s = substr($s, 0, $r->{"end"}) . substr($s, $r->{"end"}, $p - $r->{"end"}) . substr($s, $e);
+            $n = length($s);
+        }
+        $i = $r->{"end"};
+    }
+    return $out . substr($s, $i);
+}
+
+func in_comment($s, $j) {
+    my $l = rindex($s, "\n", $j) + 1;
+    return substr($s, $l, $j - $l) =~ /^\s*#|\s#\s/ ? 1 : 0;
+}
+
+# the eval at $j: { code, end, cut } or undef
+func one($s, $j) {
+    my $p = $j + 4;
+    my $w = skip_ws($s, $p); my $par = 0;
+    if (substr($s, $w, 1) eq "(") { $par = 1; $w = skip_ws($s, $w + 1); }
+    my @parts = (); my $cut = undef; my $lit = 0;
+    while (1) {
+        my $q = formatted($s, $w) // piece($s, $w);
+        if (!$q) { return undef; }
+        if ($q->{"cut"}) { if ($cut) { return undef; } $cut = $q->{"cut"}; }
+        if ($q->{"lit"}) { $lit = 1; }
+        push(@parts, @{$q->{"parts"}});
+        $p = $q->{"end"};
+        $w = skip_ws($s, $p);
+        if (substr($s, $w, 1) eq "." && substr($s, $w, 2) ne ".=" && substr($s, $w, 2) ne "..") { $w = skip_ws($s, $w + 1); next; }
+        last;
+    }
+    if (!$lit) { return undef; }
+    if ($par) {
+        if (substr($s, $w, 1) ne ")") { return undef; }
+        $p = $w + 1; $w = skip_ws($s, $p);
+    }
+    # what follows must not go on with the text
+    if (!$par && substr($s, $w, 24) !~ /^(?:[;,)}\]:]|\|\||&&|\/\/|==|!=|(?:or|and|if|unless|for|foreach|eq|ne|while)\b|$)/) { return undef; }
+    if ($cut && $cut->[0] < $p) { return undef; }
+    my @ex = ();
+    my $t = "";
+    foreach my $x (@parts) {
+        if ($x->[0] == 0) { $t .= $x->[1]; next; }
+        my $k = 0;
+        while ($k < scalar(@ex) && $ex[$k] ne $x->[1]) { $k++; }
+        if ($k == scalar(@ex)) { push(@ex, $x->[1]); }
+        $t .= "\x01" . $k . "\x02";
+    }
+    my $code = body($t, \@ex);
+    if (!defined($code)) { return undef; }
+    try { P2S::Parser::parse_file(P2S::Parser::new_parser($code . ";", "eval", 1)); } catch ($e) { return undef; }
+    return { code => $code, end => $p, cut => $cut };
+}
+
+func skip_ws($s, $p) {
+    my $n = length($s);
+    while ($p < $n) {
+        my $c = substr($s, $p, 1);
+        if ($c =~ /\s/) { $p++; next; }
+        last;
+    }
+    return $p;
+}
+
+# one text or variable at $p
+func piece($s, $p) {
+    my $r = substr($s, $p, 4000);
+    if ($r =~ /^<<(~?)([ \t]*(["'])([^"'\n]+)\3|(\w+))/) {
+        my ($ind, $tag, $raw) = ($1, $4 // $5, ($3 // "") eq "'" ? 1 : 0);
+        my $end = $p + length($&);
+        my $b = index($s, "\n", $end);
+        if ($b < 0) { return undef; }
+        $b++;
+        my $e = $b; my $text = ""; my $found = 0;
+        while ($e < length($s)) {
+            my $k = index($s, "\n", $e);
+            if ($k < 0) { $k = length($s); }
+            my $l = substr($s, $e, $k - $e);
+            $e = $k + 1;
+            if ($l eq $tag || ($ind ne "" && $l =~ /^\s*\Q$tag\E$/)) { $found = 1; last; }
+            $text .= $l . "\n";
+        }
+        if (!$found) { return undef; }
+        my $pt = $raw ? [[0, $text]] : fill($text, "");
+        return $pt ? { parts => $pt, end => $end, cut => [$b, $e > length($s) ? length($s) : $e], lit => 1 } : undef;
+    }
+    if ($r =~ /^'((?:[^'\\]|\\.)*)'/s) {
+        my $t = $1; my $l = length($&);
+        $t =~ s/\\([\\'])/$1/g;
+        return { parts => [[0, $t]], end => $p + $l, lit => 1 };
+    }
+    if ($r =~ /^"((?:[^"\\]|\\.)*)"/s) {
+        my $l = length($&);
+        my $pt = fill($1, "\"");
+        return $pt ? { parts => $pt, end => $p + $l, lit => 1 } : undef;
+    }
+    if ($r =~ /^(qq?)(?![\w=,;])\s*([^\w\s])/) {
+        my $raw = $1 eq "q" ? 1 : 0; my $o = $2;
+        my $b = $p + length($&); my $c = $o;
+        my $k = index("([{<", $o);
+        if ($k >= 0) { $c = substr(")]}>", $k, 1); }
+        my $d = 1; my $e = $b;
+        while ($e < length($s)) {
+            my $x = substr($s, $e, 1);
+            if ($x eq "\\") { $e += 2; next; }
+            if ($x eq $c) { $d--; if ($d == 0) { last; } }
+            elsif ($x eq $o) { $d++; }
+            $e++;
+        }
+        if ($d != 0) { return undef; }
+        my $t = substr($s, $b, $e - $b);
+        if ($raw) { $t =~ s/\\(\\|\Q$o\E|\Q$c\E)/$1/g; return { parts => [[0, $t]], end => $e + 1, lit => 1 }; }
+        my $pt = fill($t, $o . $c);
+        return $pt ? { parts => $pt, end => $e + 1, lit => 1 } : undef;
+    }
+    my $v = variable($r);
+    if ($v ne "") { return { parts => [[1, $v]], end => $p + length($v) }; }
+    return undef;
+}
+
+# the variable, with its elements, that $r starts with
+func variable($r) {
+    if ($r =~ /^\$(?:(?:::)?[A-Za-z_]\w*(?:::\w+)*|\{[A-Za-z_]\w*\})(?:(?:->)?(?:\[-?(?:\d+|\$\w+)\]|\{\w+\}|\{\$\w+\}))*/) { return $&; }
+    return "";
+}
+
+# "text $x text": the pieces, or undef
+func fill($t, $delim) {
+    my @p = (); my $lit = ""; my $i = 0; my $n = length($t);
+    while ($i < $n) {
+        my $c = substr($t, $i, 1);
+        if ($c eq "\\") {
+            my $d = substr($t, $i + 1, 1);
+            $i += 2;
+            if ($d eq "n") { $lit .= "\n"; } elsif ($d eq "t") { $lit .= "\t"; }
+            elsif ($d =~ /[\w]/) { return undef; }
+            else { $lit .= $d; }
+            next;
+        }
+        if ($c eq "\$") {
+            my $v = variable(substr($t, $i));
+            if ($v eq "") { return undef; }
+            push(@p, [0, $lit], [1, $v]); $lit = "";
+            $i += length($v);
+            next;
+        }
+        if ($c eq "@" && substr($t, $i + 1, 1) =~ /[\w{\$:]/) { return undef; }
+        $lit .= $c; $i++;
+    }
+    push(@p, [0, $lit]);
+    return \@p;
+}
+
+func text_of($t) {
+    # name characters and filled in pieces as the inside of a "..." text
+    $t =~ s/([\\"\$\@])/\\$1/g;
+    $t =~ s/\x01(\d+)\x02/"\${text_" . $1 . "}"/ge;
+    return $t;
+}
+
+# the Perl code of the eval block, or undef
+func body($t, $ex) {
+    $t =~ s/^[ \t]*#[^\n]*$//gm;
+    my $n = scalar(@{$ex});
+    my $plain = $n == 0 ? 1 : 0;
+    if (!$plain && $t =~ /^\s*(?:require|use)\s+([\w:\x01\x02]+)\s*;?\s*(?:1\s*;?)?\s*$/) { return "eval { P5::load(\"" . text_filled($1, $ex) . "\"); 1 }"; }
+    # these are looked at elsewhere (P2S::Gen::gen_evals)
+    if ($t =~ /^\s*(?:use|require)\s+[\w:\x01\x02]+(?:\s+[\w.:\x01\x02]+)?\s*(?:\(\s*\))?\s*;?\s*(?:1;?)?\s*$/) { return undef; }
+    if ($t =~ /^\s*(?:use|require)\s+[^;]*;?\s*(?:1;?)?\s*$/) { return undef; }
+    if ($t =~ /^\s*$/) { return undef; }
+    # a pattern built when the program runs
+    if ($t =~ /^\s*qr/ && !$plain) { return undef; }
+    my $pkg = "";
+    if ($t =~ s/^\s*package\s+([\w:\x01\x02]+)\s*;//) {
+        $pkg = $1;
+        # the rest must not care where it runs
+        if ($t =~ /\b(?:package|__PACKAGE__|SUPER::|caller|our|use\s+(?:base|parent|overload|constant))\b/) { return undef; }
+        if ($t !~ /^\s*(?:\+?\s*sub\b.*|1?;?\s*)$/s) { return undef; }
+    }
+    if ($plain && $pkg eq "") { return "eval {" . $t . "\n}"; }
+    if ($pkg ne "" && $t =~ /^\s*(?:1;?)?\s*$/) { return undef; }
+
+    # sub NAME { ... }
+    my $q = $pkg ne "" ? text_of($pkg) . "::" : "";
+    if ($t =~ /\bsub\s+[\w:\x01\x02]+/) {
+        my $o = ""; my $named = 0;
+        while ($t =~ /^(.*?)\bsub\s+([\w:\x01\x02]+)\s*(\([^()]*\))?\s*(\{(?:[^{}]|(?4))*\})\s*;?/s) {
+            my ($pre, $name, $b) = ($1, $2, $4);
+            my $rest = substr($t, length($&));
+            if ($name !~ /\x01/ && $pkg eq "") { return undef; }
+            if (length($name) == 0) { return undef; }
+            $o .= $pre . "*{\"" . (index($name, "::") >= 0 ? "" : $q) . text_of($name) . "\"} = sub " . $b . ";";
+            $t = $rest; $named = 1;
+        }
+        if ($t =~ /\bsub\s+[\w\x01]/) { return undef; }
+        $t = $o . $t;
+        if ($t !~ /;\s*1\s*;?\s*$/) { $t .= " 1;"; }
+        $t = "no strict 'refs'; " . $t;
+    }
+
+    # require NAME...;   NAME->VERSION(...)
+    $t =~ s/(^|[;{]\s*)require\s+([\w:]*\x01[\w:\x01\x02]*)\s*;/$1 . "P5::load(\"" . text_of($2) . "\");"/ge;
+    if ($t =~ /\b(?:use|require)\s+[\w:]*\x01/) { return undef; }
+
+    # texts in the code
+    my @lit = ();
+    $t =~ s/\bqq\s*\{([^{}"]*\x01[^{}"]*)\}/"\"" . $1 . "\""/ge;
+    $t =~ s/'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"/keep_text(\@lit, $&, $1, $2)/ge;
+    if ($t =~ /\x03BAD/) { return undef; }
+    # \$a OP \$b
+    $t =~ s/(\(\s*|=\s*|^\s*|[;{]\s*)(\$\w+(?:->)?(?:\[\d+\]|\{\w+\})?|\x04\d+\x05|\d+)\s*\x01(\d+)\x02\s*(\$\w+(?:->)?(?:\[\d+\]|\{\w+\})?|\x04\d+\x05|\d+)(?=\s*(?:[);}]|$))/$1 . "P5::binop(\$text_" . $3 . ", " . $2 . ", " . $4 . ")"/ge;
+    # \$_[0] $test, a text like "> 5"
+    $t =~ s/(\$_\[\d+\]|\$\w+)[ \t]+\x01(\d+)\x02(?=\s*(?:[;)}]|$))/"P5::op_text(\$text_" . $2 . ", " . $1 . ")"/ge;
+    # $Pkg::NAME of a package named by a variable
+    $t =~ s/([\$\@%])((?:[\w:]|\x01\d+\x02)*\x01\d+\x02(?:[\w:]|\x01\d+\x02)*)/$1 . "{\"" . text_of($2) . "\"}"/ge;
+    # &NAME(...), NAME(...)
+    $t =~ s/(?<![\w:>\x02{"])&?((?:[\w:]|\x01\d+\x02)*\x01\d+\x02(?:[\w:]|\x01\d+\x02)*)(?=\()/"&{\"" . text_of($1) . "\"}"/ge;
+    # CLASS->, ->METHOD
+    $t =~ s/(?<![\w:\x02"}])((?:[\w:]|\x01\d+\x02)*\x01\d+\x02(?:[\w:]|\x01\d+\x02)*)(?=->)/names($1)/ge;
+    $t =~ s/(->\s*)\x01(\d+)\x02(?![\w\x01])/$1 . "\$text_" . $2/ge;
+    # {KEY}
+    $t =~ s/(?<=[\w>\]}])\{\s*\x01(\d+)\x02\s*\}/"{\$text_" . $1 . "}"/ge;
+    # a value of its own
+    if ($t =~ /^\s*\x01\d+\x02\s*;?\s*$/) { return undef; }
+    my %data = ();
+    while ($t =~ s/((?:^|[;{(,=!]|\breturn|\bunless|\bif)\s*)\x01(\d+)\x02(?=\s*(?:[;}),]|$))/${$1}\$data_${$2}/) { $data{$2} = 1; }
+    # beside an operator it must be one value: "1 + 2" would bind differently
+    my %one = ();
+    while ($t =~ s/((?:^|[-+*\/.<>=;{(,]|\b(?:x|eq|ne|lt|gt|le|ge|cmp|and|or|return))\s*)\x01(\d+)\x02(?=\s*(?:[-+*\/.<>=!;}),?|&]|\b(?:x|eq|ne|lt|gt|le|ge|cmp|and|or)\b|$))/${$1}\$data_${$2}/) { $data{$2} = 1; $one{$2} = 1; }
+    if ($t =~ /[\x01\x02]/) { return undef; }
+    $t =~ s/\x04(\d+)\x05/$lit[$1]/g;
+    my $k = 0; my $h = ""; my $d = "";
+    foreach my $e (@{$ex}) {
+        # what must be data is read in front of the eval: when it is code,
+        # the program stops instead of leaving a message in $@
+        if ($data{$k}) { $d .= "my \$data_" . $k . " = P5::eval_" . ($one{$k} ? "one" : "text") . "(" . $e . "); "; }
+        if ($t =~ /\$(?:\{text_$k\}|text_$k\b)/) { $h .= "my \$text_" . $k . " = " . $e . "; "; }
+        $k++;
+    }
+    if ($d ne "") { return "do { " . $d . "(eval { " . $h . $t . "\n}) }"; }
+    return "eval { " . $h . $t . "\n}";
+}
+
+func text_filled($t, $ex) {
+    $t =~ s/\x01(\d+)\x02/"\" . " . $ex->[$1] . " . \""/ge;
+    return $t;
+}
+
+# sprintf(FORMAT, $x, $y): the pieces of the text
+func formatted($s, $p) {
+    my $r = substr($s, $p, 40);
+    if ($r !~ /^sprintf\s*(\(?)\s*/) { return undef; }
+    my $par = $1; $p += length($&);
+    my $f = piece($s, $p);
+    if (!$f || !$f->{"lit"}) { return undef; }
+    $p = $f->{"end"};
+    my @a = ();
+    while (1) {
+        $p = skip_ws($s, $p);
+        if (substr($s, $p, 1) ne ",") { last; }
+        $p = skip_ws($s, $p + 1);
+        my $v = variable(substr($s, $p, 400));
+        if ($v eq "" && substr($s, $p, 40) =~ /^\d+(?=\s*[,);])/) { $v = $&; }
+        if ($v eq "") { return undef; }
+        push(@a, $v); $p += length($v);
+    }
+    if ($par ne "") { if (substr($s, $p, 1) ne ")") { return undef; } $p++; }
+    my @out = (); my $k = 0;
+    foreach my $x (@{$f->{"parts"}}) {
+        if ($x->[0] == 1) { push(@out, $x); next; }
+        my $t = $x->[1];
+        while ($t =~ /^(.*?)%([sd%])/s) {
+            my ($a, $c) = ($1, $2); $t = substr($t, length($&));
+            if ($c eq "%") { push(@out, [0, $a . "%"]); next; }
+            if ($k >= scalar(@a)) { return undef; }
+            push(@out, [0, $a], [1, $a[$k++]]);
+        }
+        if ($t =~ /%/) { return undef; }
+        push(@out, [0, $t]);
+    }
+    return { parts => \@out, end => $p, cut => $f->{"cut"}, lit => 1 };
+}
+
+func names($t) {
+    if ($t =~ /^\x01(\d+)\x02$/) { return "\$text_" . $1; }
+    return "\"" . text_of($t) . "\"";
+}
+
+func keep_text($lit, $all, $a, $b) {
+    my $t = $all;
+    if ($all =~ /\x01/) {
+        if (defined($a)) { $t = $a; if ($t =~ /\\/) { return "\x03BAD"; } $t = "\"" . text_of($t) . "\""; }
+        else { $t =~ s/\x01(\d+)\x02/"\${text_" . $1 . "}"/ge; }
+    }
+    push(@{$lit}, $t);
+    return "\x04" . (scalar(@{$lit}) - 1) . "\x05";
+}

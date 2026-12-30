@@ -1699,7 +1699,9 @@ func gen_evals($c, $n) {
             return p5($c, "fill_in") . "(" . gen($c, $l->{"kids"}->[1]) . ", captures())";
         }
     }
-    return unsupported($c, $n, "eval of a string");
+    if (!$e) { return unsupported($c, $n, "eval of a string"); }
+    warn_at($c, $n, "eval of a string: a number, a text or a data structure can be read when the program runs, code cannot");
+    return p5($c, "eval_string") . "(" . gen($c, $e) . ")";
 }
 
 func simple_tail($l) {
@@ -1799,6 +1801,12 @@ func proto_args($c, $n, $proto) {
 
 func gen_call($c, $n) {
     my $f = $n->{"name"};
+    # written by P2S::EvalText
+    if ($f =~ /^P5::(eval_text|eval_one|op_text|binop|load)$/) {
+        my $h = $1;
+        if ($h eq "load") { P2S::Convert::maybe_modules($c); }
+        return p5($c, $h) . "(" . ($n->{"args"} ? gen($c, $n->{"args"}) : "") . ")";
+    }
     my $user = $c->{"subs"}->{$c->{"pkg"} . "::" . $f};
     if (!$user && $f =~ /^(?:main)?::(\w+)$/) { $user = $c->{"subs"}->{"main::" . $1}; }
     if (!$user && $f =~ /::/) { $user = $c->{"subs"}->{$f}; }

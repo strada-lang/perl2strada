@@ -87,7 +87,12 @@ look. Licence and author are kept.
 
 Not supported:
 
-- `eval` of a string, source filters, `format` / `write`
+- `eval` of a string that is put together while the program runs and is code.
+  A text the converter can see becomes ordinary code, also with variables in it
+  (`eval "sub $name { ... }"`, `eval "require $class"`, `eval "\$x $op \$y"`);
+  a text that holds data (a number, a list, what `Data::Dumper` wrote) is read
+  by `P5::eval_string`
+- source filters, `format` / `write`
 - symbol tables, most typeglob assignments (`*name = sub {...}` works), `tie`
   on file handles
 - `(?{ code })` in patterns, `` $` `` and `$'`, setting `$;`

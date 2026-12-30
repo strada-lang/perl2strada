@@ -4,6 +4,7 @@
 package P2S::Source;
 
 use P2S::Parser;
+use P2S::EvalText;
 
 # use List::AllUtils qw(NAMES): which of the two modules has each name
 func list_uses($names) {
@@ -55,6 +56,7 @@ func prepare($s) {
     $s =~ s/\beval(\s+)'((?:[^'\\]|\\.)*)'/eval_text($&, $1, $2)/gse;
     $s =~ s/\beval(\s+)"([^"\\\$\@]*)"/eval_text($&, $1, $2)/gse;
     $s =~ s/\beval(\s*)(?:q|qq)\s*(\{(?:[^{}]|(?2))*\})/eval_text($&, $1, substr($2, 1, length($2) - 2))/gse;
+    $s = P2S::EvalText::convert($s);
     # Strada's own import() does it
     $s =~ s/^[ \t]*\*import[ \t]*=[ \t]*\\&Exporter::import[ \t]*;//gm;
     # bootstrap Foo::Bar $VERSION;
