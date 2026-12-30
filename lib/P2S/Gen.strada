@@ -767,6 +767,13 @@ func class_name($c, $w) {
 func gen_bw($c, $n) {
     my $w = $n->{"name"};
     if ($w =~ /^(.+)::$/) { my $p = $1; if ($n->{"cls"}) { return class_name($c, $p); } return "\"" . $p . "\""; }
+    # Mod::name->method calls Mod::name when there is such a function
+    if ($n->{"cls"} && $w =~ /^(.+)::([a-z_]\w*)$/ && !$c->{"pkgs"}->{$w}) {
+        my $fm = $1;
+        my $ff = $2;
+        my $fi = $c->{"subs"}->{$w} ? undef : P2S::Convert::module_info($c, $fm);
+        if ($c->{"subs"}->{$w} || defined($fi) && $fi->{"subs"}->{$ff}) { return $w . "()"; }
+    }
     if ($n->{"cls"}) { return class_name($c, $w); }
     my $ni = $n->{"b"} + 1;
     while (toks($c)->[$ni] && toks($c)->[$ni]->{"k"} eq "o" && toks($c)->[$ni]->{"t"} eq "") { $ni++; }
