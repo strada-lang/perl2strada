@@ -3,7 +3,6 @@
 
 use lib "lib";
 use P2S::Convert;
-use P2S::Helpers;
 
 package main;
 
@@ -72,8 +71,6 @@ func main() int {
     if (!scalar(@files) || ($out ne "" && scalar(@files) > 1) || ($follow && $dir eq "")) { usage(2); }
     my $status = 0;
     my %done;
-    my $helpers = 0;
-    my $temps = 0;
     my @todo = map { { path => $_, to => "" } } @files;
     while (scalar(@todo)) {
         my $j = shift(@todo);
@@ -98,8 +95,6 @@ func main() int {
         }
         if ($to eq "") { print($text); }
         else { write_file($to, $text); }
-        if ($text =~ /^use P5;/m) { $helpers = 1; }
-        if ($text =~ /^use P5::Temp;/m) { $temps = 1; }
         if (!$quiet) { foreach my $x (@w) { say(STDERR, $f . ":" . $x->{"line"} . ": " . $x->{"msg"}); } }
         if (scalar(@w) && $status == 0) { $status = 1; }
         foreach my $m (sort(keys(%{$r->{"modules"}}))) {
@@ -110,12 +105,6 @@ func main() int {
             if ($follow) { push(@todo, { path => $p, to => $dir . "/lib/" . $rel . ".strada" }); }
             elsif (!$quiet) { say(STDERR, $f . ": uses " . $m . " (" . $p . "): convert it too, or use -r"); }
         }
-    }
-    if ($helpers) {
-        my $to = $dir ne "" ? $dir . "/lib/P5.strada" : $out ne "" ? core::dirname($out) . "/P5.strada" : "P5.strada";
-        write_file($to, P2S::Helpers::all());
-        if ($temps) { $to =~ s/P5\.strada$/P5\/Temp.strada/; core::mkdir(core::dirname($to), 0777); write_file($to, P2S::Helpers::temp()); }
-        if (!$quiet) { say(STDERR, "perl2strada: wrote " . $to . " (the module P5 the converted files use)"); }
     }
     return $status;
 }

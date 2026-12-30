@@ -57,9 +57,8 @@ result from its own directory.
 
 Some of Perl's behaviour has no direct counterpart: messages that end in
 `at FILE line N.`, `$@` after `eval`, `$?`, `@ARGV` read by `<>`, and so on.
-Those become calls into a small package, `P5`. A single program gets only the
-functions it uses, at the end of the file. With modules, all of `P5` is written
-to `lib/P5.strada`.
+Those become calls into `P5`, a module of Strada's standard library: a
+converted program needs a Strada that has it (`lib/P5.strada`).
 
 ## CPAN modules: cpan2strada
 
@@ -79,8 +78,6 @@ look. Licence and author are kept.
   functions written in C are stubs that throw and name the function.
 - Expect work by hand. Modules that make functions while they run, evaluate
   strings as code or test for Perl's warnings pass few of their tests.
-- `perl5-compat` in the output has the helper module `P5` that the converted
-  packages share.
 
 ## What a note means
 
@@ -121,5 +118,4 @@ Test the result against the Perl program before relying on it.
 | `lib/P2S/Analyze.strada` | scopes, contexts, parameters |
 | `lib/P2S/Gen.strada` | expressions and statements |
 | `lib/P2S/Convert.strada` | files, packages, modules |
-| `lib/P2S/Helpers.strada` | the source of `P5` |
 | `t/run.py` | converts, runs and compares with perl; takes files of your own |

@@ -13,7 +13,6 @@ use P2S::Parser;
 use P2S::Interp;
 use P2S::Analyze;
 use P2S::Gen;
-use P2S::Helpers;
 use P2S::Source;
 
 # modules Strada has under the same name
@@ -856,7 +855,8 @@ func assemble($c, $o, $tail) {
             if ($at <= $lastmain) { $lastmain++; }
         }
     }
-    if ($helpers && $anymods) { $uses .= "use P5;\n"; if ($c->{"tempobj"}) { $uses .= "use P5::Temp;\n"; } }
+    if ($helpers) { $uses .= "use P5;\n"; if ($c->{"tempobj"}) { $uses .= "use P5::Temp;\n"; } }
+    if ($c->{"testhelp"}) { $uses .= "use P5::Test;\n"; }
     # declarations go after the use lines that start a package's part
     my $cur = "main";
     my $done = {};
@@ -900,7 +900,5 @@ func assemble($c, $o, $tail) {
     $text =~ s/\s+$/\n/;
     # (pod that indentation moved)
     $text =~ s/\n[ \t]+\n(=[a-z])/\n\n${$1}/g;
-    if ($anymods) { $text .= P2S::Helpers::pick_tests($c->{"helpers"}); }
-    if ($helpers && !$anymods) { $text .= "\n" . P2S::Helpers::pick($c->{"helpers"}); }
     return $text;
 }

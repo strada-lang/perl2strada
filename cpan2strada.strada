@@ -118,9 +118,8 @@ func build($w) {
     $w->{"res"} = $r;
     my %pd;
     foreach my $x (keys(%{$w->{"deps"}})) { $pd{C2S::Build::pkg_name($x)} = C2S::Build::pkg_version($done{$x}->{"dist"}->{"version"}); }
-    C2S::Build::write_meta($d, $to, \%pd, $r->{"helpers"});
+    C2S::Build::write_meta($d, $to, \%pd);
     my @libs = ($to . "/lib", map { $done{$_}->{"to"} . "/lib" } @dep);
-    push(@libs, $opt{"dir"} . "/perl5-compat/lib");
     $w->{"libs"} = \@libs;
     # does each module compile?
     my @m = grep { !$r->{"failed"}->{$_} } map { $_->{"name"} } @{$d->{"modules"}};
@@ -222,7 +221,6 @@ func main() int {
     $opt{"dir"} = core::realpath($opt{"dir"});
     foreach my $k ("strada", "interp", "perl") { if ($opt{$k} =~ /\//) { $opt{$k} = core::realpath($opt{$k}) // $opt{$k}; } }
     $opt{"home"} = core::mkdtemp("/tmp/cpan2strada.XXXXXX");
-    C2S::Build::write_helpers($opt{"dir"});
     my $st = 0;
     foreach my $x (@m) {
         my $n;

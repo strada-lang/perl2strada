@@ -16,7 +16,11 @@ use P2S::Analyze;
 
 func warn_at($c, $n, $msg) { P2S::Analyze::warn_at($c, ref($n) ? $n->{"line"} : $n, $msg); }
 
-func p5($c, $name) { $c->{"helpers"}->{$name} = 1; return "P5::" . $name; }
+func p5($c, $name) {
+    if ($name =~ /^test_(.*)/) { $c->{"testhelp"} = 1; return "P5::Test::" . $1; }
+    $c->{"helpers"}->{$name} = 1;
+    return "P5::" . $name;
+}
 
 func keep_lines($s) { $s =~ s/\n/\x05/g; return $s; }
 
@@ -2078,7 +2082,7 @@ func imported_name($c, $m, $f) {
     elsif ($m eq "Test") { $t = $f eq "ok" ? "P5::test_eq" : "P5::test_" . $f; }
     elsif ($m eq "Storable") { $f =~ s/^lock_//; return $m . "::" . sub_word($c, $f); }
     else { return $m . "::" . sub_word($c, $f); }
-    if ($t =~ /^P5::(.*)/) { p5($c, $1); }
+    if ($t =~ /^P5::(.*)/) { $t = p5($c, $1); }
     if ($t =~ /^POSIX::/) { $c->{"adduse"}->{"POSIX"} = 1; }
     return $t;
 }
