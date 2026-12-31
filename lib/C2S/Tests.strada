@@ -38,6 +38,10 @@ func verdict($run, $ref) {
     my $rc = $run->[0];
     my $t = tap($run->[1]);
     if ($rc == 124 || $rc == 137) { return ["TIMEOUT", ""]; }
+    if ($t->{"skip"} && $t->{"ok"} + $t->{"bad"} == 0 && $rc == 0) {
+        my @k = grep { $_ =~ /^1\.\.0/ } split(/\n/, $run->[1]);
+        return ["SKIPPED", $k[0] // ""];
+    }
     if ($t->{"ok"} + $t->{"bad"} == 0 && $rc != 0) {
         my @l = grep { $_ =~ /\S/ && $_ !~ /^(?:1\.\.\d|#)/ } split(/\n/, $run->[1]);
         my @e = grep { $_ =~ /rror|cannot|not / } @l;

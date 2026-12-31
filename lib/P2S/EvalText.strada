@@ -230,6 +230,11 @@ func body($t, $ex) {
         while ($t =~ /^(.*?)\bsub\s+([\w:\x01\x02]+)\s*(\([^()]*\))?\s*(\{(?:[^{}]|(?4))*\})\s*;?/s) {
             my ($pre, $name, $b) = ($1, $2, $4);
             my $rest = substr($t, length($&));
+            if ($name =~ /^\w+$/ && $pkg eq "") {
+                # sub NAME () { !! $x }
+                if ($b !~ /^\{[^{};]*;?\s*\}$/ || $b =~ /\@_|\$_|\breturn\b/) { return undef; }
+                $o .= $pre . "*" . $name . " = sub " . $b . ";"; $t = $rest; $named = 1; next;
+            }
             if ($name !~ /\x01/ && $pkg eq "") { return undef; }
             if (length($name) == 0) { return undef; }
             $o .= $pre . "*{\"" . (index($name, "::") >= 0 ? "" : $q) . text_of($name) . "\"} = sub " . $b . ";";
@@ -254,6 +259,8 @@ func body($t, $ex) {
     $t =~ s/(\(\s*|=\s*|^\s*|[;{]\s*)(\$\w+(?:->)?(?:\[\d+\]|\{\w+\})?|\x04\d+\x05|\d+)\s*\x01(\d+)\x02\s*(\$\w+(?:->)?(?:\[\d+\]|\{\w+\})?|\x04\d+\x05|\d+)(?=\s*(?:[);}]|$))/$1 . "P5::binop(\$text_" . $3 . ", " . $2 . ", " . $4 . ")"/ge;
     # \$_[0] $test, a text like "> 5"
     $t =~ s/(\$_\[\d+\]|\$\w+)[ \t]+\x01(\d+)\x02(?=\s*(?:[;)}]|$))/"P5::op_text(\$text_" . $2 . ", " . $1 . ")"/ge;
+    # *NAME = \&OTHER;  with names made of a variable
+    $t =~ s/(^|[;{]\s*)\s*\*((?:\w|\x01\d+\x02)+)\s*=\s*\\&((?:\w|\x01\d+\x02)+)(?=\s*(?:;|$))/$1 . "*{\"" . text_of($2) . "\"} = \\&{\"" . text_of($3) . "\"}"/ge;
     # $Pkg::NAME of a package named by a variable
     $t =~ s/([\$\@%])((?:[\w:]|\x01\d+\x02)*\x01\d+\x02(?:[\w:]|\x01\d+\x02)*)/$1 . "{\"" . text_of($2) . "\"}"/ge;
     # &NAME(...), NAME(...)

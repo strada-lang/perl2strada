@@ -42,7 +42,7 @@ my %DEFAULT = (
     "Benchmark" => "timeit timethis timethese timediff timestr", "Fcntl" => "O_RDONLY O_WRONLY O_RDWR O_CREAT O_EXCL O_TRUNC O_APPEND O_NONBLOCK F_GETFD F_SETFD F_GETFL F_SETFL FD_CLOEXEC",
     "POSIX" => "floor ceil fmod pow strftime mktime strtol strtod isatty setsid _exit tan asin acos atan sinh cosh tanh log10 ctime LONG_MAX LONG_MIN DBL_MAX DBL_MIN DBL_EPSILON INT_MAX INT_MIN UINT_MAX WNOHANG EXIT_SUCCESS EXIT_FAILURE toupper tolower strerror dup2 isspace isdigit isalpha ispunct LC_ALL LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES setlocale localeconv tzset EINTR ENOENT EACCES EEXIST EAGAIN WIFEXITED WEXITSTATUS WIFSIGNALED WTERMSIG",
     "Test::More" => "ok is isnt like unlike is_deeply cmp_ok skip todo_skip pass fail diag note explain plan done_testing can_ok isa_ok new_ok use_ok require_ok subtest BAIL_OUT eq_array eq_hash",
-    "Test::Simple" => "ok", "Test" => "plan ok skip", "JSON" => "encode_json decode_json to_json from_json", "JSON::PP" => "encode_json decode_json", "JSON::XS" => "encode_json decode_json",
+    "Test::Builder" => "", "Test::Simple" => "ok", "Test" => "plan ok skip", "JSON" => "encode_json decode_json to_json from_json", "JSON::PP" => "encode_json decode_json", "JSON::XS" => "encode_json decode_json",
     "Cpanel::JSON::XS" => "encode_json decode_json", "JSON::MaybeXS" => "encode_json decode_json"
 );
 my %TAGS = ("Fcntl" => "LOCK_SH LOCK_EX LOCK_NB LOCK_UN SEEK_SET SEEK_CUR SEEK_END", "POSIX" => "");
@@ -107,6 +107,9 @@ func maybe_modules($c) {
         if ($c->{"module"} && $m eq ($c->{"pkg"} // "")) { next; }
         need_module($c, $m);
     }
+    # $class = "URI";  a module Strada has
+    my $own = $c->{"p"}->{"src"};
+    while ($own =~ /=\s*(["'])([A-Z]\w*(?:::\w+)*)\1\s*;/g) { my $m = $2; if ($HAVE{$m} && !$MAPPED{$m} && !$PRAGMA{$m} && $m ne ($c->{"pkg"} // "")) { $c->{"adduse"}->{$m} = 1; } }
     # Module::Implementation: implementations => [ 'XS', 'PP' ]
     if ($s =~ /\bimplementations\s*=>\s*(?:qw\s*)?[\[(]([^\])]*)[\])]/) {
         my $il = $1;
@@ -220,6 +223,17 @@ func module_info($c, $m) {
             while ($s =~ /^\s*\*(\w+)\s*=\s*\\&(\w+)\s*;/mg) { my ($al, $of) = ($1, $2); if ($proto{$of}) { $proto{$al} = $proto{$of}; } }
             my %subs = %consts;
             while ($s =~ /^\s*(?:sub\s+|\*)(\w+)\b/mg) { $subs{$1} = 1; }
+            # for my $sub (keys %api) { ... eval "sub $sub(&;@) { ... }"; }
+            if ($s =~ /\bfor(?:each)?\s+my\s+\$(\w+)\s*\(\s*(?:sort\s+)?keys\s+%(\w+)\s*\)\s*\{(.*?)\n\}/s) {
+                my ($ev, $eh, $eb) = ($1, $2, $3);
+                if ($eb =~ /\beval\s*\(?\s*(?:"|qq\W)\s*sub\s+\$$ev\s*(\([\$\@%&*;\\\[\]]*\))?/) {
+                    my $ep = $1;
+                    if ($s =~ /%$eh\s*=\s*\((.*?)\)\s*;/s) {
+                        my $et = $1;
+                        while ($et =~ /(\w+)\s*=>/g) { my $en = $1; $subs{$en} = 1; push(@k, $en); if (defined($ep)) { $proto{$en} = $ep; } }
+                    }
+                }
+            }
             my $dyn = $s =~ /^\s*\*\{/m ? 1 : 0;      # makes functions while it runs
             # variables it hands to every user: @EXPORT = qw($DEBUG) and, in an
             # import() of its own, *{caller() . "::RE"} = \%RE
@@ -238,6 +252,23 @@ func module_info($c, $m) {
                 foreach my $f (@{$oi->{"export"}}, @{$oi->{"ok"}}) { if (!$subs{$f}) { $from{$f} = $oi->{"from"}->{$f} // $o; } }
                 foreach my $f (keys(%{$oi->{"proto"}})) { $proto{$f} //= $oi->{"proto"}->{$f}; }
                 foreach my $f (keys(%{$oi->{"consts"}})) { $consts{$f} //= 1; }
+            }
+            # names it exports that come from a module it uses itself
+            my @open = grep { $_ =~ /^\w+$/ && !$subs{$_} && !$from{$_} } (@e, @k);
+            if (scalar(@open)) {
+                while ($s =~ /^\s*use\s+([A-Z]\w*(?:::\w+)*)\s*(;|qw[^;]*;)/mg) {
+                    my ($o, $ol) = ($1, $2);
+                    if ($o eq $m || $o =~ /^(?:Exporter|Test::More|Carp|POSIX)$/) { next; }
+                    my $oi = module_info($c, $o);
+                    if (!$oi) { next; }
+                    my %has = map { $_ => 1 } ($ol eq ";" ? @{$oi->{"export"}} : grep { $ol =~ /\b$_\b/ } (@{$oi->{"export"}}, @{$oi->{"ok"}}));
+                    foreach my $f (@open) { if ($has{$f} && !$from{$f}) { $from{$f} = $oi->{"from"}->{$f} // $o; if ($oi->{"consts"}->{$f}) { $consts{$f} = 1; } if ($oi->{"proto"}->{$f}) { $proto{$f} //= $oi->{"proto"}->{$f}; } } }
+                }
+            }
+            # Module::Implementation: the functions are those of the pure-Perl twin
+            if ($s =~ /\bModule::Implementation\b/) {
+                my $oi = module_info($c, $m . "::PP");
+                if ($oi) { foreach my $f (keys(%{$oi->{"proto"}})) { if (!$subs{$f}) { $proto{$f} //= $oi->{"proto"}->{$f}; } } }
             }
             $r = { evars => \@evars, gvars => \@gvars, from => \%from, subs => \%subs, dyn => $dyn, path => $p, export => \@e, ok => \@k, consts => \%consts, proto => \%proto, import => $s =~ /\bsub\s+import\b/ ? 1 : 0 };
             last;
@@ -538,6 +569,7 @@ func gen_use($c, $n) {
     if ($m eq "bignum" || $m eq "bigint" || $m eq "bigrat") { P2S::Analyze::warn_at($c, $line, "use " . $m . " is dropped"); return ""; }
     if ($m eq "threads" || $m eq "English") { P2S::Analyze::warn_at($c, $line, "use " . $m . " is not converted"); return ""; }
     if ($m eq "Moose" || $m eq "Moo" || $m eq "Mouse") { P2S::Analyze::warn_at($c, $line, $m . " is not converted: write \"has rw str \$name;\" and \"extends\" by hand"); return ""; }
+    if ($m eq "Test::Builder") { if ($c->{"useseen"}->{"Test"}) { return ""; } $c->{"useseen"}->{"Test"} = 1; return "use Test;"; }
     if ($m eq "Test") { if ($c->{"useseen"}->{"Test"}) { return ""; } $c->{"useseen"}->{"Test"} = 1; return "use Test;"; }
     if ($m eq "Test::More" || $m eq "Test::Simple") {
         my $l = $n->{"args"};

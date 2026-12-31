@@ -83,6 +83,12 @@ func prepare($s) {
     $s =~ s/\beval(\s+)'((?:[^'\\]|\\.)*)'/eval_text($&, $1, $2)/gse;
     $s =~ s/\beval(\s+)"([^"\\\$\@]*)"/eval_text($&, $1, $2)/gse;
     $s =~ s/\beval(\s*)(?:q|qq)\s*(\{(?:[^{}]|(?2))*\})/eval_text($&, $1, substr($2, 1, length($2) - 2))/gse;
+    # $code .= "...";  in a loop and  eval $code;  behind it: each piece alone
+    if ($s =~ /\bmy\s+\$(\w+)\s*=\s*(?:''|"")\s*;/) {
+        my @cv; my $rest = $s;
+        while ($rest =~ /\bmy\s+\$(\w+)\s*=\s*(?:''|"")\s*;/g) { push(@cv, $1); }
+        foreach my $v (@cv) { $s = eval_pieces($s, $v); }
+    }
     $s = P2S::EvalText::convert($s);
     # Strada's own import() does it
     $s =~ s/^[ \t]*\*import[ \t]*=[ \t]*\\&Exporter::import[ \t]*;//gm;
@@ -98,6 +104,14 @@ func prepare($s) {
     # the whole file: do { local $/, <$fh> }   do { local (@ARGV, $/) = FILE; <> }
     $s =~ s/\bdo(\s*\{\s*)local\s+\$\/\s*,\s*(<\$?\w+>\s*;?\s*\})/"do" . $1 . "local \$\/; " . $2/ge;
     $s =~ s/\bdo\s*\{\s*local\s*\(\s*(?:\@ARGV\s*,\s*\$\/|\$\/\s*,\s*\@ARGV)\s*\)\s*=\s*(?:\(\s*undef\s*,\s*)?(\$\w+|"[^"]*"|'[^']*')\s*\)?\s*;\s*<(?:ARGV)?>\s*;?\s*\}/"do { open(my \$text_fh, \"<\", " . $1 . "); local \$\/; <\$text_fh> }"/ge;
+    # $pack .= "::" ...  keys %{$pack}
+    if ($s =~ /(\$\w+)\s*\.=\s*(["'])::\2\s*(?:unless|if|;)/) { my $sv = $1; $s =~ s/%\{\s*\Q$sv\E\s*\}/"%{\"" . $sv =~ s{^\$(.*)$}{\$\{$1\}}r . "::\"}"/ge; }
+    # delete $Socket::{name}; frees a function nothing uses
+    $s =~ s/\b(?:undef|delete)\s*\(?\s*\$(?:\w+::)+\{\w+\}\s*\)?\s*;//g;
+    # "${ \__FILE__ }"
+    $s =~ s/\$\{\s*\\\s*__(FILE|LINE|PACKAGE)__\s*\}/"\@{[__" . $1 . "__]}"/ge;
+    # local *NAME = $ref;  of an array or hash
+    $s =~ s/(?<=\n)([ \t]*)local\s+\*(\w+)\s*=\s*(\$[^;]*;)/array_glob($s, $&, $1, $2, $3)/ge;
     # local *NAME; *NAME = $ref;   @NAME and %NAME are then what $ref refers to
     for (my $i = 0; $i < 5; $i++) {
         my $was = $s;
@@ -106,7 +120,7 @@ func prepare($s) {
     }
     # the reason why a test may fail
     if ($s =~ /\bTest::(?:More|Most|Simple)\b/ && $s =~ /\$(?:Test::More::|main::)?TODO\b/) {
-        $s =~ s/\bour\s+\$TODO\s*;//g;
+        $s =~ s/(?<!\\)\bour\s+\$TODO\s*;//g;
         $s =~ s/\buse\s+vars\s+(?:qw\s*\(\s*\$TODO\s*\)|'\$TODO')\s*;//g;
         $s =~ s/(?:\bour\s+)?\$(?:Test::More::|main::)?TODO\b/"\$Test::todo"/ge;
     }
@@ -123,6 +137,24 @@ func element_names($names, $from, $scalar) {
     foreach my $x (@o) { $scalar->{$x} = 1; }
     if ($e !~ /^\$\w+$|\]$/) { $e = "(" . $e . ")"; }
     return "(" . join(", ", map { "\$" . $_ . "_ref" } @o) . ") = (" . join(", ", map { "\\" . $e . "->[" . $i++ . "]" } @o) . ")";
+}
+
+func eval_pieces($s, $v) {
+    my $ev = 0; my $add = 0; my $all = 0;
+    while ($s =~ /\beval\s+\$$v\s*;/g) { $ev++; }
+    if ($ev != 1) { return $s; }
+    while ($s =~ /\$$v\s*\.=\s*"(?:[^"\\]|\\.)*(?:;|\})(?:\\n)?"\s*;/g) { $add++; }
+    while ($s =~ /\$$v\b/g) { $all++; }
+    if (!$add || $all != $add + 2) { return $s; }
+    $s =~ s/\$$v(\s*)\.=\s*("(?:[^"\\]|\\.)*(?:;|\})(?:\\n)?"\s*;)/"eval" . $1 . $2/ge;
+    $s =~ s/\bmy\s+\$$v\s*=\s*(?:''|"")\s*;//;
+    $s =~ s/\beval\s+\$$v\s*;//;
+    return $s;
+}
+
+func array_glob($s, $all, $in, $n, $r) {
+    if ($s !~ /[\@%]$n\b|\$$n\s*[\[{]|\$#$n\b/) { return $all; }
+    return $in . "local *" . $n . "; *" . $n . " = " . $r;
 }
 
 func local_globs($all, $in, $names, $t) {
@@ -188,7 +220,7 @@ func with_required($s, $file) {
     my $front = "";
     my $dir = core::dirname($file // ".");
     my @found;
-    while ($s =~ /^[ \t]*(?:require|do)\s+(["'])((?:\.\/)?[\w\/.-]+\.pl)\1\s*;/mg) { push(@found, [$&, $2]); }
+    while ($s =~ /^[ \t]*(?:require|do)\s+(["'])((?:\.\/)?[\w\/.-]+\.(?:pl|inc))\1\s*;/mg) { push(@found, [$&, $2]); }
     my %seen;
     foreach my $x (@found) {
         my $rel = $x->[1];

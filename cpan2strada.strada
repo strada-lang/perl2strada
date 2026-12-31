@@ -124,6 +124,8 @@ func build($w) {
     delete($s{$d->{"name"}});
     my @dep = sort(keys(%s));
     my @src = map { lib_of($done{$_}->{"dist"}) } @dep;
+    $d->{"needed"} = $w->{"top"} ? 0 : 1;
+    $d->{"depdyn"} = scalar(grep { $done{$_}->{"dist"}->{"dynamic"} } @dep) > 0 ? 1 : 0;
     my $r = C2S::Build::modules($d, $to, \@src);
     $w->{"res"} = $r;
     my %pd;
@@ -143,7 +145,7 @@ func build($w) {
     }
     $w->{"gone"} = \%gone;
     # does each module compile?
-    my @m = grep { !$r->{"failed"}->{$_} } map { $_->{"name"} } @{$d->{"modules"}};
+    my @m = grep { !$r->{"failed"}->{$_} && !$r->{"own"}->{$_} } map { $_->{"name"} } @{$d->{"modules"}};
     my $home = $opt{"home"};
     my $sh = $opt{"interp"};
     my @chk = Parallel::Fork::map(func ($m) {

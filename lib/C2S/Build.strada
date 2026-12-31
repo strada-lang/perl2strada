@@ -19,6 +19,7 @@ func twin($m) { return $TWIN{$m} // ""; }
 func strada_has($m) {
     # "" or the Strada module to use
     if ($OTHER{$m}) { return $OTHER{$m}; }
+    if ($m =~ /^(?:IO::(?:Compress|Uncompress)|Compress::Raw)::/) { return "compress"; }
     if ($m =~ /^JSON::(?:PP|XS|MaybeXS)$|^Cpanel::JSON::XS$/) { return "JSON"; }
     return P2S::Convert::in_strada($m) ? $m : "";
 }
@@ -80,9 +81,13 @@ func modules($d, $to, $dirs) {
     }
     my $xs = C2S::Dist::xs_functions($d);
     foreach my $f (@{$d->{"files"}}) { if ($f =~ /^(?:lib|t)\/.*\.(?:pm|t)$|^\w+\.pm$/ && P2S::Source::is_dynamic(core::slurp($d->{"dir"} . "/" . $f))) { $d->{"dynamic"} = 1; } }
+    # a module it uses may look its functions up by name
+    if ($d->{"depdyn"}) { $d->{"dynamic"} = 1; }
     $d->{"diesig"} = scalar(grep { $_ =~ /\.(?:pm|t|pl)$/ && core::slurp($d->{"dir"} . "/" . $_) =~ /__DIE__/ } @{$d->{"files"}}) > 0 ? 1 : 0;
     my @dirs = ($d->{"haslib"} ? $d->{"dir"} . "/lib" : $d->{"dir"}, @{$dirs});
     foreach my $m (@{$d->{"modules"}}) {
+        # a module of a distribution that is only needed for another module of it
+        if ($d->{"needed"} && strada_has($m->{"name"}) eq $m->{"name"}) { $r->{"own"}->{$m->{"name"}} = 1; next; }
         my $src = pp_twins(core::slurp($m->{"path"}), $d);
         my $x;
         try { $x = P2S::Convert::convert($src, $m->{"path"}, { dirs => \@dirs, module => 1, loose => 1, symtab => $d->{"dynamic"}, diesig => $d->{"diesig"} }); }

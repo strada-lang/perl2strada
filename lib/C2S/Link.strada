@@ -27,7 +27,10 @@ func new($strada) {
 # the functions of each package in a text
 func add($x, $text, $pk) {
     my $p = "main";
+    my $pod = 0;
     foreach my $l (split(/\n/, $text)) {
+        if ($l =~ /^=(\w+)/) { $pod = $1 eq "cut" ? 0 : 1; next; }
+        if ($pod) { next; }
         if ($l =~ /^\s*package\s+([\w:]+)/) { $p = $1; $pk->{$p} //= {}; }
         if (index($l, "func ") >= 0 || index($l, "fn ") >= 0) { while ($l =~ /\b(?:func|fn)\s+([\w:]+)/g) { my $n = $1; $n =~ s/^.*:://; $pk->{$p}->{$n} = 1; } }
         if ($l =~ /^\s*(?:const|has)\b.*?[\$\s](\w+)\s*(?:=|;|\()/) { $pk->{$p}->{$1} = 1; }
@@ -69,6 +72,19 @@ func has_function($x, $here, $p, $n) {
     return $k->{$n} || $k->{"*"} || $n eq "new" ? 1 : 0;
 }
 
+# A constant that another file imports into the package: the one there is
+func only_one($x, $p, $n, $all) {
+    if ($n !~ /^[A-Z][A-Z0-9_]+$/) { return $all; }
+    my $top = $p =~ s/::.*$//sr;
+    my @has = grep { $x->{"pk"}->{$_}->{$n} && $_ =~ /^\Q$top\E(?:::|$)/ } keys(%{$x->{"pk"}});
+    return scalar(@has) == 1 ? $has[0] . "::" . $n . "(" : $all;
+}
+
+func is_there($x, $here, $p, $n) {
+    if ($OWN{$p} || $p eq "main") { return 0; }
+    return ($here->{$p} && $here->{$p}->{$n}) || ($x->{"pk"}->{$p} && $x->{"pk"}->{$p}->{$n}) ? 1 : 0;
+}
+
 func has_module($x, $m, $libs) {
     my $r = $m;
     $r =~ s/::/\//g;
@@ -84,8 +100,10 @@ func fix($x, $text, $libs, $gone) {
     # modules
     my $n = 0;
     my @out;
+    my $pod = 0;
     foreach my $l (split(/\n/, $text, -1)) {
-        if ($l =~ /^\s*use\s+([A-Z][\w:]*)\s*(?:\(.*\)|qw\W.*)?\s*;\s*(?:#.*)?$/ && !has_module($x, $1, $libs)) {
+        if ($l =~ /^=(\w+)/) { $pod = $1 eq "cut" ? 0 : 1; }
+        if (!$pod && $l =~ /^\s*use\s+([A-Z][\w:]*)\s*(?:\(.*\)|qw\W.*)?\s*;\s*(?:#.*)?$/ && !has_module($x, $1, $libs)) {
             my $m = $1;
             $gone->{"use " . $m} = 1;
             $l =~ s/^(\s*)/$1 . "# not there: "/e;
@@ -93,6 +111,8 @@ func fix($x, $text, $libs, $gone) {
         push(@out, $l);
     }
     $text = join("\n", @out);
+    # what the converter did not know when it converted this file
+    $text =~ s/\bP5::undefined\("((?:\w+::)+)(\w+)"(?:, |(?=\)))/is_there($x, \%here, substr($1, 0, length($1) - 2), $2) ? $1 . $2 . "(" : only_one($x, $1, $2, $&)/ge;
     if ($text !~ /\w::\w/) { return $text; }
     my @t = Strada::Source::scan($text);
     my $z = scalar(@t);
