@@ -100,7 +100,7 @@ func prepare($s) {
     # the value that nobody wants
     $s =~ s/^([ \t]*)\(\s*undef\s*\)\s*=\s*(?=shift\b)/$1/gm;
     # values cannot be made read-only
-    $s =~ s/\bInternals::SvREADONLY\s*\([^()]*\)\s*;//g;
+    $s =~ s/(?:&|\b)Internals::SvREADONLY\s*\([^()]*\)\s*;//g;
     # does the sub take an assignment? (none does)
     $s =~ s/\beval\s*(['"])return 1; &\w+ = 1\1/0/g;
     if ($s =~ /\beval[\s(]+\$\w+/) { $s = P2S::EvalText::assembled($s); }
