@@ -83,8 +83,8 @@ result of each module is compared with the previous count.
 
 | Count | Test files that pass |
 |---|---|
-| December 30 or 31, 2026 | 612 of 1859 |
-| then | 667 of 1861 |
+| two counts earlier | 612 of 1859 |
+| the one before | 667 of 1861 |
 | December 31, 2026 | 756 of 1868 |
 
 In the last row 751 were measured in one run. The other 5 come from running two
