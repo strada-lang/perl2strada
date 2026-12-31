@@ -47,6 +47,120 @@ func convert($s) {
     return $out . substr($s, $i);
 }
 
+# my $code = "..."; $code .= "..." if COND; if (COND) { $code .= ... } eval $code;
+# The text of the whole is one eval, in which each condition, asked where it
+# stood, is an `if` around its part of the text.
+func assembled($s) {
+    my @v = (); my %seen;
+    my $rest = $s;
+    while ($rest =~ /\beval[\s(]+\$(\w+)\s*\)?\s*(?=;|\bor\b|\|\|)/g) { if (!$seen{$1}++) { push(@v, $1); } }
+    foreach my $v (@v) {
+        if ($s =~ /\$$v\s*\.=/) { $s = assemble_one($s, $v); }
+    }
+    return $s;
+}
+
+func assemble_one($s, $v) {
+    my $at = 0;
+    while (substr($s, $at) =~ /^(.*?)(\bmy\s+\$$v\s*=\s*)/s) {
+        my $b = $at + length($1); my $p = $b + length($2);
+        $at = $p;
+        my %st = (n => 0, v => $v, keep => "", parts => []);
+        my $q = text_parts($s, $p, \%st);
+        if ($q < 0) { next; }
+        $q = pieces_until($s, $q, \%st, 0);
+        if ($q < 0 || !$st{"n"} && scalar(@{$st{"parts"}}) < 2) { next; }
+        my $e = substr($s, $q);
+        if ($e !~ /^((?:(?:\w+|\$\w+|my\s+\$\w+)\s*=\s*|return\s+)?eval)(\s*\(\s*)?\s*\$$v\b/) { next; }
+        my $l = $1; my $o = $2 // ""; my $n = length($&);
+        # nothing else may ask for the text
+        if (substr($e, $n) =~ /^(?:(?!\bmy\s+\$$v\b|\n\}).)*\$$v\b/s) { next; }
+        my $new = $st{"keep"} . $l . $o . " " . join(" . ", @{$st{"parts"}});
+        $s = substr($s, 0, $b) . $new . substr($s, $q + $n);
+        $at = $b + length($new);
+    }
+    return $s;
+}
+
+# TEXT . $var . (COND ? TEXT : TEXT) ...;   the place behind the ";", or -1
+func text_parts($s, $p, $st) {
+    while (1) {
+        $p = skip_ws($s, $p);
+        my $r = substr($s, $p, 4000);
+        if ($r =~ /^\(\s*([^()?;]+(?:\([^()?;]*\))?[^()?;]*?)\s*\?\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\s*:\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\s*\)/s) {
+            my ($c, $a, $b) = ($1, $2, $3); $p += length($&);
+            if ($a =~ /^(?:''|"")$/ && $b =~ /^(?:''|"")$/) { $p = skip_ws($s, $p); my $c1 = substr($s, $p, 1); if ($c1 eq ".") { $p++; next; } if ($c1 eq ";") { return $p + 1; } return $c1 eq "}" ? $p : -1; }
+            if ($a !~ /[;}]\s*['"]$/ && $a !~ /^(?:''|"")$/ || $b !~ /[;}]\s*['"]$/ && $b !~ /^(?:''|"")$/) { return -1; }
+            my $n = cond_var($st, $c);
+            push(@{$st->{"parts"}}, "' if (" . $n . ") {'", $a, "'} else {'", $b, "'} '");
+        } else {
+            my $q = piece($s, $p);
+            if (!$q || $q->{"cut"}) { return -1; }
+            push(@{$st->{"parts"}}, substr($s, $p, $q->{"end"} - $p));
+            $p = $q->{"end"};
+        }
+        $p = skip_ws($s, $p);
+        my $c = substr($s, $p, 1);
+        if ($c eq ".") { $p++; next; }
+        if ($c eq ";") { return $p + 1; }
+        return $c eq "}" ? $p : -1;
+    }
+}
+
+func cond_var($st, $c) {
+    my $n = "\$ev_" . $st->{"v"} . "_" . $st->{"n"}++;
+    $st->{"keep"} .= "my " . $n . " = (" . $c . ") ? 1 : 0; ";
+    return $n;
+}
+
+func balanced($s, $p) {
+    # the place behind the bracket that closes the one at $p, or -1
+    my $r = substr($s, $p, 20000);
+    if ($r =~ /^(\((?:[^()'"]|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|(?1))*\))/s) { return $p + length($&); }
+    return -1;
+}
+
+# the statements up to the eval, or to the "}" of a branch
+func pieces_until($s, $p, $st, $in) {
+    my $v = $st->{"v"};
+    while (1) {
+        my $r = substr($s, $p, 4000);
+        if ($r =~ /^(?:\s+|#[^\n]*\n)+/) { $p += length($&); $r = substr($s, $p, 4000); }
+        if ($in && substr($r, 0, 1) eq "}") { return $p + 1; }
+        if (!$in && $r =~ /^(?:(?:\w+|\$\w+|my\s+\$\w+)\s*=\s*|return\s+)?eval[\s(]*\$$v\b/) { return $p; }
+        if ($r =~ /^\$$v\s*\.=\s*/) {
+            $p = text_parts($s, $p + length($&), $st);
+            if ($p < 0) { return -1; }
+            next;
+        }
+        if ($r =~ /^(if|unless)\s*(?=\()/) {
+            my $no = $1 eq "unless" ? "!" : "";
+            my $a = $p + length($&); my $e = balanced($s, $a);
+            if ($e < 0) { return -1; }
+            my $first = 1;
+            while (1) {
+                my $n = "";
+                if ($e > $a) { $n = cond_var($st, $no . substr($s, $a, $e - $a)); }
+                push(@{$st->{"parts"}}, $n ne "" ? "'" . ($first ? " if (" : "} elsif (") . $n . ") {'" : "'} else {'");
+                $first = 0; $no = "";
+                $e = skip_ws($s, $e);
+                if (substr($s, $e, 1) ne "{") { return -1; }
+                $p = pieces_until($s, $e + 1, $st, 1);
+                if ($p < 0) { return -1; }
+                my $q = substr($s, $p, 400);
+                if ($q =~ /^(?:\s|#[^\n]*\n)*elsif\s*(?=\()/) { $a = $p + length($&); $e = balanced($s, $a); if ($e < 0) { return -1; } next; }
+                if ($q =~ /^(?:\s|#[^\n]*\n)*else\s*(?=\{)/) { $e = $p + length($&); $a = $e; next; }
+                last;
+            }
+            push(@{$st->{"parts"}}, "'} '");
+            next;
+        }
+        # no strict 'refs';   my $x = ...;   a statement that leaves the text alone
+        if (!$in && $r =~ /^(?:no|use|my)\s[^;{}"]*;/ && index($&, "\$" . $v) < 0) { $st->{"keep"} .= $& . " "; $p += length($&); next; }
+        return -1;
+    }
+}
+
 func in_comment($s, $j) {
     my $l = rindex($s, "\n", $j) + 1;
     return substr($s, $l, $j - $l) =~ /^\s*#|\s#\s/ ? 1 : 0;
@@ -222,6 +336,7 @@ func body($t, $ex) {
 
     # +sub $attributes { ... }: a function without a name
     $t =~ s/(\+\s*sub)\s+\x01\d+\x02\s*(?=\{)/$1 . " "/ge;
+    $t =~ s/(\bsub\s+[\w:\x01\x02]+)\s+\x01\d+\x02\s*(?=\{)/$1 . " "/ge;
 
     # sub NAME { ... }
     my $q = $pkg ne "" ? text_of($pkg) . "::" : "";

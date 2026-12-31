@@ -89,6 +89,21 @@ func prepare($s) {
         while ($rest =~ /\bmy\s+\$(\w+)\s*=\s*(?:''|"")\s*;/g) { push(@cv, $1); }
         foreach my $v (@cv) { $s = eval_pieces($s, $v); }
     }
+    if ($s =~ /<<\s*'\w+'/ && $s =~ /\beval[\s("]+\$/) { $s = constant_texts($s); }
+    # use Clone 'clone';  in a class: clone is a method of it
+    if ($s =~ /^\s*package\s/m && $s !~ /\bsub\s+clone\b/) { $s =~ s/(\buse\s+Clone\s+[^;]*\bclone\b[^;]*;)/$1 . " sub clone { Clone::clone(\$_[0]) }"/e; }
+    $s =~ s/\boverload::(constant|remove_constant)\s+([%\@]\w+)/"overload::" . $1 . "(" . $2 . ")"/ge;
+    # push(...) xor next if ...;  the push is true
+    $s =~ s/((?:^|[;{])[ \t]*push\b[^;\n]*?)\bxor\s+next\b/$1 . "and next"/gme;
+    # local *plugins;   the function of that name is made anew
+    $s =~ s/^([ \t]*)local\s+\*(\w+)\s*;/index_of_name($s, $2) ? $& : $1/gme;
+    # the value that nobody wants
+    $s =~ s/^([ \t]*)\(\s*undef\s*\)\s*=\s*(?=shift\b)/$1/gm;
+    # values cannot be made read-only
+    $s =~ s/\bInternals::SvREADONLY\s*\([^()]*\)\s*;//g;
+    # does the sub take an assignment? (none does)
+    $s =~ s/\beval\s*(['"])return 1; &\w+ = 1\1/0/g;
+    if ($s =~ /\beval[\s(]+\$\w+/) { $s = P2S::EvalText::assembled($s); }
     $s = P2S::EvalText::convert($s);
     # Strada's own import() does it
     $s =~ s/^[ \t]*\*import[ \t]*=[ \t]*\\&Exporter::import[ \t]*;//gm;
@@ -138,6 +153,40 @@ func element_names($names, $from, $scalar) {
     if ($e !~ /^\$\w+$|\]$/) { $e = "(" . $e . ")"; }
     return "(" . join(", ", map { "\$" . $_ . "_ref" } @o) . ") = (" . join(", ", map { "\\" . $e . "->[" . $i++ . "]" } @o) . ")";
 }
+
+# my $code = <<'END'; ... END   eval "$code"; the text stands where the eval is
+func constant_texts($s) {
+    my @v; my $rest = $s;
+    while ($rest =~ /^my\s+\$(\w+)\s*=\s*<<\s*'(\w+)'\s*;[^\n]*\n(.*?\n)\2\n/gsm) { push(@v, [$1, $3, $&]); }
+    foreach my $x (@v) {
+        my ($v, $t, $decl) = @{$x};
+        my $n = 0; my $r2 = $s;
+        while ($r2 =~ /\$$v\s*(?:[.|\/&]{0,2}=(?![=~])|=~\s*(?:s|tr|y)\b)/g) { $n++; }
+        if ($n != 1) { next; }
+        # my $w = $code; substr($w, index($code, "sub") + 6, 0) = <<'END';
+        while ($s =~ /\bmy\s+\$(\w+)\s*=\s*\$$v\s*;\s*substr\s*\(\s*\$\1\s*,\s*index\s*\(\s*\$$v\s*,\s*"([^"\\\$\@]*)"\s*\)\s*\+\s*(\d+)\s*,\s*0\s*\)\s*=\s*<<\s*'(\w+)'\s*;[^\n]*\n(.*?\n)\4\n/s) {
+            my ($all, $w, $f, $k, $in) = ($&, $1, $2, int($3), $5);
+            my $at = index($t, $f) + $k;
+            if ($at < $k || $at > length($t)) { last; }
+            my $t2 = substr($t, 0, $at) . $in . substr($t, $at);
+            my $i = index($s, $all);
+            my $tail = substr($s, $i + length($all));
+            if ($tail !~ /\beval[\s(]*"?\$$w\b"?\)?/) { last; }
+            my $e = $&;
+            my $j = index($tail, $e);
+            $s = substr($s, 0, $i) . substr($tail, 0, $j) . "eval {" . $t2 . "\n}" . substr($tail, $j + length($e));
+        }
+        while ($s =~ /\beval(?:\s+"\$$v"|\s+\$$v\b|\s*\(\s*"?\$$v"?\s*\))(?=\s*(?:;|or\b|\|\|))/) {
+            my $i = index($s, $&);
+            $s = substr($s, 0, $i) . "eval {" . $t . "\n}" . substr($s, $i + length($&));
+        }
+        my $i = index($s, $decl);
+        if ($i >= 0 && substr($s, 0, $i) . substr($s, $i + length($decl)) !~ /\$$v\b/) { $s = substr($s, 0, $i) . substr($s, $i + length($decl)); }
+    }
+    return $s;
+}
+
+func index_of_name($s, $n) { return $s =~ /[\$\@%*]\{?$n\b(?!\s*;)|<$n>|\b(?:open|close|binmode|eof|print|printf|opendir|readdir)\b\s*\(?\s*\{?$n\b/ ? 1 : 0; }
 
 func eval_pieces($s, $v) {
     my $ev = 0; my $add = 0; my $all = 0;
@@ -286,6 +335,31 @@ func use_line($ws, $all, $m, $l) {
 func glob_tails($s) {
     my %t;
     while ($s =~ /\*\{\s*(?:"[^"\n]*::(\w+)"|[^}"'\n]*["']::(\w+)["'])\s*\}\s*=/g) { $t{$1 // $2} = 1; }
+    # before NAME => sub {...}, around [qw(NAME NAME)] => ...: the methods of
+    # Class::Method::Modifiers, Moo and their like
+    while ($s =~ /^[ \t]*(?:before|after|around|fresh|has|install_modifier\b[^;{]*?["'](?:before|after|around|fresh)["']\s*,)\s*\(?\s*(\w+|(?:q[qw]?\s*)?["'\[({][^)\]};=]*)/gm) {
+        my $w = $1;
+        while ($w =~ /(\w+)/g) { if ($1 !~ /^q[qw]?$/) { $t{$1} = 1; } }
+    }
+    # for my $f (IPC, FORMATTER) { ... *{$f} = ...:  constants that hold names
+    while ($s =~ /\bfor(?:each)?\s+my\s+(\$\w+)\s*\(((?:\s*[+&]?[A-Z]\w*\s*(?:\(\s*\))?\s*,?)+)\)\s*\{((?:[^\n]*\n){1,14}?)[^\n]*\*\{\s*(\$\w+)\s*\}\s*=/g) {
+        my ($v, $w, $in, $u) = ($1, $2, $3, $4);
+        if ($u eq $v) { while ($w =~ /(\w+)/g) { my $n = $1; $t{$n} = 1; $t{lc($n)} = 1; } }
+    }
+    return [keys(%t)];
+}
+
+# "package $class; ... sub description { ... }": the functions of a class that
+# is made from a text. The function a parent class has under such a name must
+# not hide them.
+func class_texts($s) {
+    my %t;
+    if ($s !~ /(?:^|["'{(])[ \t]*package\s+\$\{?\w/m) { return []; }
+    while ($s =~ /["']\s*sub\s+(\w+)\s*\{/g) { $t{$1} = 1; }
+    while ($s =~ /<<~?\s*(["']?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\n/gs) {
+        my $x = $3;
+        while ($x =~ /^[ \t]*sub\s+(\w+)\s*(?:\{|$)/gm) { $t{$1} = 1; }
+    }
     return [keys(%t)];
 }
 

@@ -1084,6 +1084,7 @@ func parse_postfix($p) {
     if (($e->{"k"} eq "var" || $e->{"k"} eq "cast") && $e->{"sig"} eq "*" && is_op($p, "{")) {
         my $s = parse_key($p);
         $e = sub_node($p, "globslot", $a, $e, $s, 0);
+        if (is_op($p, "{")) { my $k = parse_key($p); $e = sub_node($p, "key", $a, $e, $k, 1); $deref = 1; }
     }
     while (1) {
         my $t = peek($p, 0);
@@ -1314,7 +1315,7 @@ func maybe_slice($p, $n, $a) {
 func starts_term($p) {
     my $t = peek($p, 1);
     if (ends_term($t)) { return 0; }
-    if ($t->{"k"} eq "w" && $t->{"t"} eq "x") { return 0; }
+    if ($t->{"k"} eq "w" && $t->{"t"} eq "x") { my $x2 = peek($p, 2); return $x2->{"k"} eq "o" && $x2->{"t"} eq "(" && $p->{"src"} =~ /\bsub\s+x\b/ ? 1 : 0; }
     if ($t->{"k"} eq "o") {
         my $x = $t->{"t"};
         return $x eq "(" || $x eq "[" || $x eq "{" || $x eq "\\" || $x eq "-" || $x eq "+" || $x eq "!" || $x eq "~" || $x eq "++" || $x eq "--" ? 1 : 0;
@@ -1550,7 +1551,7 @@ func parse_print($p, $a, $w) {
         }
     }
     my $e = undef;
-    if (!($par && is_op($p, ")")) && starts_term($p)) { $e = parse_expr($p, 6); push(@kids, $e); }
+    if (!($par && is_op($p, ")")) && (starts_term($p) || $t->{"k"} eq "w" && $t->{"t"} eq "x" && $p->{"known"}->{"x"})) { $e = parse_expr($p, 6); push(@kids, $e); }
     if ($par) { expect($p, ")"); }
     my $r = node($p, "print", $a, \@kids);
     foreach my $k (keys(%{$n})) { $r->{$k} = $n->{$k}; }
