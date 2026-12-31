@@ -1021,7 +1021,7 @@ func gen_asg($c, $n) {
     if ($n->{"op"} eq "=" && ($n->{"l"}->{"k"} eq "local" ? $n->{"l"}->{"e"} : $n->{"l"})->{"k"} eq "var") {
         my $gl = $n->{"l"}->{"k"} eq "local" ? $n->{"l"}->{"e"} : $n->{"l"};
         if ($gl->{"sig"} eq "*" && $c->{"fhs"}->{$gl->{"name"}} && !is_code($n->{"r"}) && $n->{"r"}->{"k"} ne "anons") {
-            return ($n->{"l"}->{"k"} eq "local" ? "local " : "") . "\$" . $gl->{"name"} . " = " . gen($c, $n->{"r"});
+            return ($n->{"l"}->{"k"} eq "local" ? "local " : "") . fh_name($c, $gl->{"name"}) . " = " . gen($c, $n->{"r"});
         }
     }
     my $l = $n->{"l"};
@@ -1222,7 +1222,7 @@ func gen_local($c, $n) {
     if ($e->{"k"} eq "slice" || $e->{"k"} eq "pslice") { return unsupported($c, $n, "local on a slice"); }
     if ($e->{"k"} eq "var" && $e->{"name"} eq "ARGV" && $e->{"sig"} eq "@") { warn_at($c, $n, "local \@ARGV: the old list does not come back by itself"); return "\@ARGV"; }
     if ($e->{"k"} eq "var" && $e->{"sig"} eq "%" && $e->{"name"} eq "_" && topic_refs($c)) { return "local \$" . p5($c, "topic_h") . " = {}"; }
-    if ($e->{"k"} eq "var" && $e->{"sig"} eq "*") { return "local \$" . $e->{"name"}; }
+    if ($e->{"k"} eq "var" && $e->{"sig"} eq "*") { return "local " . ($c->{"fhs"}->{$e->{"name"}} ? fh_name($c, $e->{"name"}) : "\$" . $e->{"name"}); }
     if ($e->{"k"} eq "cast" && gen($c, $e) =~ /^P5::unsupported\(/) { return gen($c, $e); }
     # local (*STDIN)
     if ($e->{"k"} eq "paren" && $e->{"e"} && $e->{"e"}->{"k"} eq "var" && $e->{"e"}->{"sig"} eq "*" && $e->{"e"}->{"name"} =~ /^STD/) { return unsupported($c, $n, "local *" . $e->{"e"}->{"name"}); }

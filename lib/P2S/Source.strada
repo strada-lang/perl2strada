@@ -215,7 +215,7 @@ func local_globs($all, $in, $names, $t) {
     # *a = \$h{x};   $a is then that element
     foreach my $x (@n) { if ($t =~ /\*$x\s*=\s*\\\s*\$/ && $t !~ /[\@%]$x\b|\$$x\s*[\[{]|\*$x\s*=\s*+(?!\\\s*\$)/) { $scalar{$x} = 1; $t =~ s/\*$x(\s*=)/"\$" . $x . "_ref" . $1/ge; } }
     foreach my $x (keys(%scalar)) { $t =~ s/\$(?:\{$x\}|$x\b(?!_ref|\s*[\[{]))/"\${\$" . $x . "_ref}"/ge; }
-    foreach my $x (@n) { if ($scalar{$x}) { next; } if ($t !~ /\*$x\s*=\s*[\$\\](?!&)/ || $t =~ /<$x>|\\\*$x\b|\(\s*$x\s*,/) { return $all; } }
+    foreach my $x (@n) { if ($scalar{$x}) { next; } if ($t !~ /\*$x\s*=\s*[\$\\](?!&)/ || $t =~ /<$x>|\\\*$x\b|\(\s*$x\s*,/ || $t =~ /\b(?:print|printf|say|close|eof|binmode|fileno|flock|seek|tell|open|sysread|syswrite|read)\b\s*[\(\{]?\s*$x\b(?!\s*=>)/) { return $all; } }
     foreach my $x (@n) {
         if ($scalar{$x}) { next; }
         my $r = "\$" . $x . "_ref";

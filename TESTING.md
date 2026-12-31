@@ -97,8 +97,11 @@ computer.
 
 The count uses the VM because it is faster. The modules that have passing tests
 are therefore also run compiled. A test that passes one way and not the other
-points at Strada rather than at the converter. The first such run started on
-December 31, 2026; it had not finished when this was written.
+points at Strada rather than at the converter. The first such run, on
+December 31, 2026, found ten modules with tests that passed only in the VM.
+Nine had a real mistake behind them (eight in Strada, one in the converter),
+all fixed since. In Path::Tiny a test expects `$0` to be the script's own file,
+which it is not for a compiled program.
 
 ## Changes to Strada
 
